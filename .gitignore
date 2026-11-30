@@ -61,6 +61,7 @@ docs/commits_doc.md
 
 # Rust
 desktop-rust/src-tauri/target/
+desktop-rust/mcp-bridge/target/
 desktop-rust/src-tauri/target-docker/
 desktop-rust/target-docker/
 desktop-rust/node_modules/

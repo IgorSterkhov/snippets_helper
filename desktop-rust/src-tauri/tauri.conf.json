@@ -54,7 +54,8 @@
     "createUpdaterArtifacts": "v1Compatible",
     "externalBin": [
       "binaries/whisper-server",
-      "binaries/llama-server"
+      "binaries/llama-server",
+      "binaries/keyboard-helper-mcp"
     ],
     "windows": {
       "nsis": {

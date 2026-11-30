@@ -217,8 +217,12 @@ def open_inspector(browser):
     return view
 
 
-def main():
+def main(require_installer=False):
     exe, db = windows_paths()  # Before imports, starting a process, or opening any DB.
+    installer_env = ("WINDOWS_MCP_NSIS_INSTALLER", "WINDOWS_MCP_STAGED_BRIDGE")
+    installing = all(os.environ.get(k) for k in installer_env)
+    require(not (require_installer or any(os.environ.get(k) for k in installer_env)) or installing,
+            "Missing required installer or staged helper")
     from playwright.sync_api import sync_playwright
     fixture = Fixture()
     # The hosted VM is discarded after this job; WebView2 children can briefly
@@ -236,6 +240,10 @@ def main():
         with contextlib.closing(connection()) as c, c:
             fixture.seed(c, url, ca)
             fixture.verify_profile(c)
+        if installing:
+            from windows_mcp_install_smoke import run_install_acceptance
+            run_install_acceptance(pw=pw, source_exe=exe, db=db, tmp=tmp,
+                                   fixture=fixture, app=app, page_named=page_named)
         with app(pw, exe, tmp, "accept-webview") as browser:
             view = open_inspector(browser)
             view.locator("[data-fetch-live]").click()
@@ -273,14 +281,22 @@ def main():
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--require-installer", action="store_true")
     try:
-        main()
+        main(parser.parse_args().require_installer)
     except Exception as exc:
         # Public check annotation: only source line numbers, never exception
         # text, process arguments, test note bodies or session credentials.
         import traceback
         if os.environ.get("GITHUB_ACTIONS") == "true":
-            frames = [str(frame.lineno) for frame in traceback.extract_tb(exc.__traceback__)
-                      if Path(frame.filename).resolve() == Path(__file__).resolve()]
-            print("::error::Windows GUI smoke failed at fixture lines " + " -> ".join(frames), flush=True)
+            sources = {Path(__file__).resolve(): "gui",
+                       Path(__file__).resolve().with_name("windows_mcp_install_smoke.py"): "install"}
+            frames = [f"{sources[Path(f.filename).resolve()]}:{f.lineno}"
+                      for f in traceback.extract_tb(exc.__traceback__) if Path(f.filename).resolve() in sources]
+            print("::error::Windows fixture failed at " + " -> ".join(frames), flush=True)
+            import re
+            if re.fullmatch(r"Windows installer acceptance failed at fixture I[0-9]{3}", str(exc)):
+                print("::error::" + str(exc), flush=True)
         raise

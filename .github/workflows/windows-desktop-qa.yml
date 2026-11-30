@@ -25,12 +25,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Build unpackaged QA executable (no signing, installer or upload)
+      - name: Build native Windows app and standalone MCP helper
         id: build
         working-directory: desktop-rust/src-tauri
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          python ../scripts/build_mcp_bridge.py --test --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @('whisper-server','llama-server')) {
             $file = Join-Path (Resolve-Path binaries) "$name-x86_64-pc-windows-msvc.exe"
             # Assembly-only fixtures. Neither sidecar is run by this test.
@@ -53,10 +56,56 @@ jobs:
               exit 1
             }
           }
-      - name: Compare, reject stale text, accept, restart and restore in WebView2
+          $env:KEYBOARD_HELPER_QA_BRIDGE = (Resolve-Path binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe).Path
+          $lines = cargo test --locked --lib agent::ipc_tests::mcp_built_bridge_runtime_stop_stopped_app_and_restart -- --exact --ignored
+          $result = $LASTEXITCODE
+          $lines | Write-Output
+          if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
+            Write-Output "::error::Packaged MCP helper runtime acceptance failed"
+            exit 1
+          }
+      - name: Read through the helper with native Codex CLI (no account or model turn)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: desktop-rust/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cliDir = Join-Path $env:RUNNER_TEMP 'desktop-qa-codex'
+          if (Test-Path -LiteralPath $cliDir) { throw 'QA client directory already exists' }
+          npm install --prefix "$cliDir" --ignore-scripts --no-audit --no-fund '@openai/codex@0.172.0-win32-x64'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:KEYBOARD_HELPER_QA_CODEX = (Resolve-Path "$cliDir/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin/codex.exe").Path
+          $env:KEYBOARD_HELPER_QA_PYTHON = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $env:KEYBOARD_HELPER_QA_BRIDGE = (Resolve-Path binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe).Path
+          $lines = cargo test --locked --lib agent::ipc_tests::mcp_built_bridge_codex_app_server_read_isolated -- --exact --ignored
+          $result = $LASTEXITCODE
+          $lines | Write-Output
+          if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
+            Write-Output "::error::Codex Windows first read failed"
+            exit 1
+          }
+      - name: Assemble disposable NSIS installer (no signing or upload)
+        id: installer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: desktop-rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Use a file for the override: Windows npm.cmd quoting must not
+          # reinterpret JSON. Keep QA overrides outside the checkout.
+          $config = Join-Path $env:RUNNER_TEMP 'desktop-qa-bundle.json'
+          [IO.File]::WriteAllText($config, '{"bundle":{"createUpdaterArtifacts":false}}')
+          npm exec --yes --package=@tauri-apps/cli@2.10.1 -- tauri bundle --debug --bundles nsis --config "$config"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = @(Get-ChildItem -LiteralPath 'src-tauri/target/debug/bundle/nsis' -File -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw 'Expected exactly one test NSIS installer' }
+          "WINDOWS_MCP_NSIS_INSTALLER=$($files[0].FullName)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $helper = (Resolve-Path 'src-tauri/binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe').Path
+          "WINDOWS_MCP_STAGED_BRIDGE=$helper" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Check installed helper across reinstall and conflict recovery in WebView2
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check playwright==1.56.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python desktop-rust/scripts/windows_conflict_smoke.py
+          python desktop-rust/scripts/windows_conflict_smoke.py --require-installer

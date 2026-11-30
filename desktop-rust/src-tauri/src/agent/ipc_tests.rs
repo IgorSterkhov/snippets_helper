@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
@@ -330,4 +330,329 @@ async fn mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop(
     })
     .await
     .unwrap();
+}
+
+fn qa_executable(variable: &str) -> std::path::PathBuf {
+    let configured = std::env::var_os(variable)
+        .unwrap_or_else(|| panic!("{variable} must name the explicitly built QA executable"));
+    let path = std::path::PathBuf::from(configured);
+    assert!(path.is_absolute(), "{variable} must be an absolute path");
+    assert!(path.is_file(), "{variable} does not name a regular file");
+    path.canonicalize()
+        .unwrap_or_else(|_| panic!("{variable} could not be resolved"))
+}
+
+fn qa_notes_fixture() -> (Arc<DbState>, String, String, String) {
+    use crate::db::queries::{create_note, create_note_folder};
+
+    let mut conn = init_test_db();
+    let allowed = create_note_folder(&conn, "Allowed QA folder", 0, None).unwrap();
+    let private = create_note_folder(&conn, "Private QA folder", 0, None).unwrap();
+    let shown = create_note(
+        &conn,
+        allowed.id.unwrap(),
+        "Unicode QA note",
+        "Разрешённая заметка 🧪",
+    )
+    .unwrap();
+    let hidden = create_note(
+        &conn,
+        private.id.unwrap(),
+        "Private QA note",
+        "never expose this private fixture",
+    )
+    .unwrap();
+    permissions::configure(&mut conn, true, &["notes".into()], &[allowed.uuid]).unwrap();
+    let token = permissions::rotate(&mut conn).unwrap();
+    (
+        Arc::new(DbState::new(conn)),
+        token,
+        shown.uuid,
+        hidden.uuid,
+    )
+}
+
+struct QaBridge {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    stderr: Option<tokio::process::ChildStderr>,
+}
+
+impl QaBridge {
+    fn spawn(executable: &std::path::Path, endpoint: &str, token: &str) -> Self {
+        use std::process::Stdio;
+
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .arg("--endpoint")
+            .arg(endpoint)
+            .env_clear()
+            .env("KEYBOARD_HELPER_MCP_TOKEN", token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for name in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command.spawn().expect("QA bridge failed to start");
+        let stdin = child.stdin.take().expect("QA bridge stdin was not piped");
+        let stdout = child.stdout.take().expect("QA bridge stdout was not piped");
+        let stderr = child.stderr.take().expect("QA bridge stderr was not piped");
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout: tokio::io::BufReader::new(stdout).lines(),
+            stderr: Some(stderr),
+        }
+    }
+
+    async fn request(&mut self, message: Value) -> Value {
+        use tokio::io::AsyncWriteExt;
+
+        let stdin = self.stdin.as_mut().expect("QA bridge stdin is open");
+        let encoded = serde_json::to_vec(&message).unwrap();
+        stdin.write_all(&encoded).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = timeout(Duration::from_secs(5), self.stdout.next_line())
+            .await
+            .expect("QA bridge response timed out")
+            .expect("QA bridge stdout read failed")
+            .expect("QA bridge exited before responding");
+        serde_json::from_str(&line).expect("QA bridge emitted non-JSON stdout")
+    }
+
+    async fn wait(mut self, token: &str) -> (std::process::ExitStatus, Vec<u8>) {
+        let status = timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .expect("QA bridge did not exit while its stdin remained open")
+            .expect("QA bridge wait failed");
+        assert!(
+            self.stdout.next_line().await.unwrap().is_none(),
+            "QA bridge emitted unexpected stdout"
+        );
+        let mut diagnostics = Vec::new();
+        self.stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut diagnostics)
+            .await
+            .unwrap();
+        let diagnostics = String::from_utf8_lossy(&diagnostics);
+        assert!(
+            !diagnostics.contains(token),
+            "QA bridge diagnostics exposed its credential"
+        );
+        assert!(
+            !diagnostics.contains("never expose this private fixture"),
+            "QA bridge diagnostics exposed private content"
+        );
+        assert!(
+            !diagnostics.contains("Разрешённая заметка 🧪"),
+            "QA bridge diagnostics exposed response content"
+        );
+        (status, diagnostics.into_owned().into_bytes())
+    }
+}
+
+async fn qa_assert_note_reads(bridge: &mut QaBridge, shown_uuid: &str, hidden_uuid: &str) {
+    let initialized = bridge
+        .request(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "native-helper-qa", "version": "1"}
+            }
+        }))
+        .await;
+    assert_eq!(initialized["id"], 1);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+
+    let stdin = bridge.stdin.as_mut().unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    let tools = bridge
+        .request(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+        .await;
+    assert_eq!(tools["id"], 2);
+    assert!(tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "get_record"));
+
+    let found = bridge
+        .request(json!({
+            "jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"search_records","arguments":{"kind":"note","query":"Unicode QA"}}
+        }))
+        .await;
+    let items = found["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["target"]["uuid"], shown_uuid);
+
+    let shown = bridge
+        .request(json!({
+            "jsonrpc":"2.0", "id":4, "method":"tools/call",
+            "params":{"name":"get_record","arguments":{"kind":"note","uuid":shown_uuid}}
+        }))
+        .await;
+    assert_eq!(shown["result"]["isError"], false);
+    assert_eq!(
+        shown["result"]["structuredContent"]["fields"]["content"],
+        "Разрешённая заметка 🧪"
+    );
+
+    let denied = bridge
+        .request(json!({
+            "jsonrpc":"2.0", "id":5, "method":"tools/call",
+            "params":{"name":"get_record","arguments":{"kind":"note","uuid":hidden_uuid}}
+        }))
+        .await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(!denied.to_string().contains("never expose this private fixture"));
+}
+
+/// Runs only by an explicit QA command with the separately built helper path.
+/// It is ignored so ordinary native unit tests never substitute an old shim or
+/// silently depend on a workspace-adjacent executable.
+#[tokio::test]
+#[ignore = "requires KEYBOARD_HELPER_QA_BRIDGE=/absolute/path/to/keyboard-helper-mcp"]
+async fn mcp_built_bridge_runtime_stop_stopped_app_and_restart() {
+    use super::runtime::Runtime;
+
+    timeout(Duration::from_secs(35), async {
+        let executable = qa_executable("KEYBOARD_HELPER_QA_BRIDGE");
+        let (db, token, shown_uuid, hidden_uuid) = qa_notes_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("native-helper-qa");
+
+        let runtime = Runtime::new(db.clone(), Some(dir.clone()));
+        let endpoint = runtime.reconcile().await.unwrap().endpoint.unwrap();
+        let mut bridge = QaBridge::spawn(&executable, &endpoint, &token);
+        qa_assert_note_reads(&mut bridge, &shown_uuid, &hidden_uuid).await;
+
+        // Keep stdin owned and open: application disconnect alone must wake the
+        // helper so an updater can replace the executable on Windows.
+        runtime.stop().await;
+        let _ = bridge.wait(&token).await;
+
+        let stopped = QaBridge::spawn(&executable, &endpoint, &token);
+        let (stopped_status, _) = stopped.wait(&token).await;
+        assert!(
+            !stopped_status.success(),
+            "QA bridge accepted a stopped application endpoint"
+        );
+        assert!(runtime.status().await.unwrap().endpoint.is_none());
+        #[cfg(unix)]
+        assert!(!std::path::Path::new(&endpoint).exists());
+        #[cfg(windows)]
+        assert!(
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&endpoint)
+                .is_err()
+        );
+
+        let restarted = Runtime::new(db, Some(dir));
+        assert_eq!(
+            restarted.reconcile().await.unwrap().endpoint.as_deref(),
+            Some(endpoint.as_str())
+        );
+        let mut reconnected = QaBridge::spawn(&executable, &endpoint, &token);
+        qa_assert_note_reads(&mut reconnected, &shown_uuid, &hidden_uuid).await;
+        restarted.stop().await;
+        let _ = reconnected.wait(&token).await;
+    })
+    .await
+    .expect("built MCP bridge lifecycle QA timed out");
+}
+
+/// Opt-in acceptance through the real Codex app-server. The driver creates an
+/// empty temporary CODEX_HOME and calls MCP tools directly, without a model turn.
+#[tokio::test]
+#[ignore = "requires absolute KEYBOARD_HELPER_QA_BRIDGE, KEYBOARD_HELPER_QA_CODEX and KEYBOARD_HELPER_QA_PYTHON paths"]
+async fn mcp_built_bridge_codex_app_server_read_isolated() {
+    use super::runtime::Runtime;
+    use std::process::Stdio;
+
+    timeout(Duration::from_secs(95), async {
+        let bridge = qa_executable("KEYBOARD_HELPER_QA_BRIDGE");
+        let codex = qa_executable("KEYBOARD_HELPER_QA_CODEX");
+        let python = qa_executable("KEYBOARD_HELPER_QA_PYTHON");
+        let (db, token, shown_uuid, hidden_uuid) = qa_notes_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(
+            db,
+            Some(tmp.path().canonicalize().unwrap().join("codex-helper-qa")),
+        );
+        let endpoint = runtime.reconcile().await.unwrap().endpoint.unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("scripts/mcp_codex_smoke.py")
+            .canonicalize()
+            .expect("Codex QA driver is missing");
+
+        let mut command = tokio::process::Command::new(python);
+        command
+            .arg(script)
+            .arg("--codex")
+            .arg(codex)
+            .arg("--bridge")
+            .arg(bridge)
+            .arg("--endpoint")
+            .arg(&endpoint)
+            .arg("--visible-uuid")
+            .arg(&shown_uuid)
+            .arg("--hidden-uuid")
+            .arg(&hidden_uuid)
+            .env_clear()
+            .env("KEYBOARD_HELPER_MCP_TOKEN", &token)
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for name in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = timeout(Duration::from_secs(85), command.output())
+            .await
+            .expect("Codex app-server QA driver timed out")
+            .expect("Codex app-server QA driver failed to start");
+        let combined = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
+        let combined = String::from_utf8_lossy(&combined);
+        assert!(
+            !combined.contains(&token),
+            "Codex QA diagnostics exposed the helper credential"
+        );
+        assert!(
+            !combined.contains("never expose this private fixture"),
+            "Codex QA diagnostics exposed private content"
+        );
+        assert!(
+            !combined.contains("Разрешённая заметка 🧪"),
+            "Codex QA diagnostics exposed response content"
+        );
+        assert!(output.status.success(), "Codex app-server QA failed");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "CODEX MCP QA: PASS (direct tool calls; no model turn)"
+        );
+        runtime.stop().await;
+    })
+    .await
+    .expect("isolated Codex MCP QA timed out");
 }

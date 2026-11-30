@@ -162,7 +162,8 @@ main:     preflight SKIPPED ──► release (cache-seed only)
 release history. Native `v*` tags also require the tag version to match
 `Cargo.toml`, `Cargo.lock`, and `tauri.conf.json`. It then runs the frontend
 browser smoke suite for both tag types; native tags additionally run locked
-Rust check/tests on Ubuntu with disposable Linux sidecar stubs. A failed
+Rust check/tests on Ubuntu with disposable voice sidecar stubs, the real
+standalone MCP helper, and a scoped read/stop/restart subprocess test. A failed
 preflight blocks release creation and frontend asset packaging; the `main`
 cache-seed path remains independent. The frontend packaging job repeats the
 release-history check as defense in depth.
@@ -193,6 +194,15 @@ binaries before Tauri packaging. The slow block is usually
 `Build llama-server from source (for Gemma post-processing)`, especially on
 macOS with Metal enabled.
 
+`keyboard-helper-mcp` is not a voice sidecar. Build it from the same source
+revision and Rust target as the desktop app, regardless of voice cache hits.
+For a source checkout, run `python3 scripts/build_mcp_bridge.py --test` from
+`desktop-rust/` before building the Tauri crate (add `--release` for a native
+package). The script stages the executable in `src-tauri/binaries/`. It keeps
+the helper's Cargo outputs separate from Tauri's sidecar copies. Native
+installers include this console binary beside the desktop executable; never
+add it to an OTA zip or give the renderer a shell-execute capability for it.
+
 The `Cache sidecar binaries` step only skips those builds when
 `steps.sidecars-cache.outputs.cache-hit == 'true'`. If the later
 `Build whisper-server from source` or `Build llama-server from source` steps
@@ -207,8 +217,8 @@ wget -qO- 'https://api.github.com/repos/IgorSterkhov/snippets_helper/actions/cac
 Look for keys like:
 
 ```text
-sidecars-macOS-whisper-...-llama-...-v1
-sidecars-Windows-whisper-...-llama-...-v1
+sidecars-macOS-whisper-...-llama-...-v2
+sidecars-Windows-whisper-...-llama-...-v2
 ```
 
 Important finding from the `v1.3.27` release investigation:

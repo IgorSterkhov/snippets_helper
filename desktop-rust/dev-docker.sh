@@ -115,6 +115,7 @@ if [ "$MODE" = "test" ]; then
         --files-from=/source-manifest \
         -cf - | tar -C /work/source-copy -xf -
       mkdir -p /work/source-copy/src-tauri/binaries
+      python3 /work/source-copy/scripts/build_mcp_bridge.py --test
       install -m 755 /dev/null /work/source-copy/src-tauri/binaries/whisper-server-x86_64-unknown-linux-gnu
       install -m 755 /dev/null /work/source-copy/src-tauri/binaries/llama-server-x86_64-unknown-linux-gnu
       pkg-config --exists alsa
@@ -122,6 +123,10 @@ if [ "$MODE" = "test" ]; then
       cd /work/source-copy/src-tauri
       cargo check --locked
       cargo test --locked
+      export KEYBOARD_HELPER_QA_BRIDGE="$PWD/binaries/keyboard-helper-mcp-x86_64-unknown-linux-gnu"
+      result=$(cargo test --locked --lib agent::ipc_tests::mcp_built_bridge_runtime_stop_stopped_app_and_restart -- --exact --ignored)
+      echo "$result"
+      grep -Fq "test result: ok. 1 passed; 0 failed;" <<< "$result"
     ' || DOCKER_STATUS=$?
 
   CLEANUP_STATUS=0
@@ -164,11 +169,11 @@ COMMON_ARGS=(
 case "$MODE" in
   dev)
     echo "→ Starting cargo tauri dev (Ctrl+C to stop)"
-    exec docker run "${COMMON_ARGS[@]}" -it "$IMAGE" cargo tauri dev
+    exec docker run "${COMMON_ARGS[@]}" -it "$IMAGE" bash -ec 'python3 scripts/build_mcp_bridge.py && exec cargo tauri dev'
     ;;
   build)
     echo "→ Building AppImage (takes 5-10 min)"
-    exec docker run "${COMMON_ARGS[@]}" "$IMAGE" cargo tauri build --bundles appimage
+    exec docker run "${COMMON_ARGS[@]}" "$IMAGE" bash -ec 'python3 scripts/build_mcp_bridge.py --release && exec cargo tauri build --bundles appimage'
     ;;
   shell)
     exec docker run "${COMMON_ARGS[@]}" -it "$IMAGE" bash
