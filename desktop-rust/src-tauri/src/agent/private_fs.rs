@@ -17,14 +17,25 @@ fn canonical_drive_path_checks_the_root_and_children() {
     let tmp = tempfile::tempdir().unwrap();
     let nested = tmp.path().join("nested");
     fs::create_dir(&nested).unwrap();
+    no_links(&nested).expect("existing Windows directory");
     let canonical = nested.canonicalize().unwrap();
-    assert!(matches!(canonical.components().next(), Some(Component::Prefix(p))
-        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))));
+    let Some(Component::Prefix(prefix)) = canonical.components().next() else {
+        panic!("expected a Windows drive prefix");
+    };
+    assert!(matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_)));
     let root = canonical.ancestors().last().unwrap();
     no_links(root).expect("valid canonical drive root");
     no_links(&canonical).expect("existing canonical directory");
-    assert_eq!(no_links(&canonical.join("missing")).unwrap_err().kind(), io::ErrorKind::NotFound);
-    assert_eq!(no_links(Path::new("C:relative")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        no_links(&canonical.join("missing")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    for invalid in [Path::new("C:relative"), Path::new(prefix.as_os_str())] {
+        assert_eq!(
+            no_links(invalid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 pub fn no_links(path: &Path) -> io::Result<()> {
@@ -36,8 +47,20 @@ pub fn no_links(path: &Path) -> io::Result<()> {
         return Err(unsafe_path());
     }
     let mut current = std::path::PathBuf::new();
-    for part in path.components() {
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
         current.push(part);
+        // A drive prefix is not a directory. Inspect the complete root as
+        // one path, then inspect each descendant exactly as before.
+        #[cfg(windows)]
+        if matches!(part, Component::Prefix(p) if matches!(
+            p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )) {
+            match parts.next() {
+                Some(root @ Component::RootDir) => current.push(root),
+                _ => return Err(unsafe_path()),
+            }
+        }
         let meta = fs::symlink_metadata(&current)?;
         if meta.file_type().is_symlink() {
             return Err(unsafe_path());
