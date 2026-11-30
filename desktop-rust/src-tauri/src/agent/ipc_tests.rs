@@ -372,6 +372,44 @@ fn qa_notes_fixture() -> (Arc<DbState>, String, String, String) {
     )
 }
 
+/// A portable, test-only Windows listener. The controller supplies a fresh
+/// derived key on private stdin; no credential, digest or content is logged.
+/// No GUI, app configuration, persistent database or network sync is started.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires a disposable controller with two private stdio pipes"]
+async fn mcp_wsl_disposable_fixture() {
+    use std::io::{IsTerminal, Read, Write};
+    use super::runtime::Runtime;
+
+    assert!(!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal());
+    let (key_tx, key_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    // A detached reader lets the fixture exit on its deadline even if the
+    // controller dies without closing an inherited handle.
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut key = [0u8; 32];
+        if input.read_exact(&mut key).is_ok() && key_tx.send(key).is_ok() {
+            let _ = stop_tx.send(matches!(input.read(&mut [0u8; 1]), Ok(0)));
+        }
+    });
+    let key = timeout(Duration::from_secs(10), key_rx).await.unwrap().unwrap();
+    let (db, _, shown, hidden) = qa_notes_fixture();
+    assert_eq!(db.lock_recover().execute(
+        "UPDATE agent_mcp_access SET secret_hash=?1 WHERE singleton=1 AND enabled=1",
+        rusqlite::params![&key[..]],
+    ).unwrap(), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(db, Some(tmp.path().canonicalize().unwrap().join("wsl-qa")));
+    let endpoint = runtime.reconcile().await.unwrap().endpoint.unwrap();
+    println!("KH_WSL_FIXTURE {}", json!({"endpoint":endpoint, "shown":shown, "hidden":hidden}));
+    std::io::stdout().flush().unwrap();
+    let ended = timeout(Duration::from_secs(150), stop_rx).await;
+    runtime.stop().await;
+    assert!(matches!(ended, Ok(Ok(true))), "QA controller did not close its pipe cleanly");
+}
+
 struct QaBridge {
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,

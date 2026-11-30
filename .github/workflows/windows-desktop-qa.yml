@@ -109,3 +109,44 @@ jobs:
           python -m pip install --disable-pip-version-check playwright==1.56.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python desktop-rust/scripts/windows_conflict_smoke.py --require-installer
+      - name: Prepare exactly two disposable WSL2 test executables
+        id: wslpair
+        if: ${{ success() && github.event_name == 'push' && contains(github.event.head_commit.message, '[wsl2-qa]') }}
+        working-directory: desktop-rust/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = cargo test --locked --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @($metadata | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and
+            $_.target.name -eq 'keyboard_helper' -and $_.target.kind -contains 'lib'
+          })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one desktop library test executable' }
+          $testFile = Get-Item -LiteralPath $tests[0].executable -ErrorAction Stop
+          $bridge = Get-Item -LiteralPath 'binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe' -ErrorAction Stop
+          $debugRoot = (Resolve-Path -LiteralPath 'target/debug').Path
+          $relative = [IO.Path]::GetRelativePath($debugRoot,$testFile.FullName).Replace('\','/')
+          if ($relative -notmatch '^(deps/|build/keyboard-helper/[0-9a-f]+/out/)keyboard_helper-[0-9a-f]+\.exe$') { throw 'Unexpected test target' }
+          foreach ($item in @($testFile,$bridge)) {
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or $item.Length -gt 200MB) { throw 'Unexpected test binary' }
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'wsl2-fixture-pair'
+          if (Test-Path -LiteralPath $stage) { throw 'Refusing existing staging directory' }
+          New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+          Copy-Item -LiteralPath $testFile.FullName -Destination (Join-Path $stage 'mcp-runtime-test.exe')
+          Copy-Item -LiteralPath $bridge.FullName -Destination (Join-Path $stage 'keyboard-helper-mcp.exe')
+          $entries = @(Get-ChildItem -LiteralPath $stage -Force)
+          if ($entries.Count -ne 2) { throw 'Unexpected staging contents' }
+          python ../scripts/check_wsl_fixture_pair.py "$stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain approved two-file WSL2 fixture for one day
+        if: ${{ success() && steps.wslpair.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wsl2-mcp-qa-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/wsl2-fixture-pair/keyboard-helper-mcp.exe
+            ${{ runner.temp }}/wsl2-fixture-pair/mcp-runtime-test.exe
+          if-no-files-found: error
+          retention-days: 1
