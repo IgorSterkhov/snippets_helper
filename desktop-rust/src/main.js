@@ -358,6 +358,9 @@ document.addEventListener('visibilitychange', () => {
 document.addEventListener('DOMContentLoaded', () => {
   console.log('[keyboard-helper] frontend loaded @', new Date().toISOString());
   installExternalLinkGuard();
+  window.__TAURI__?.event?.listen?.('sync-resolution-changed', ({payload}) => {
+    if (payload==='notes' || payload==='shortcuts') window.dispatchEvent(new Event('resolution:'+payload));
+  }).catch(()=>{});
   const standalone = getStandaloneRequest().standalone;
   const launchpad = getLaunchpadRequest();
   main();

@@ -65,22 +65,7 @@ fn sync_settings(state: &State<'_, DbState>) -> Result<(String, String, Option<S
 }
 
 fn http_client(api_url: &str, ca_cert: Option<&str>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45));
-    if let Some(path) = ca_cert {
-        if std::path::Path::new(path).is_file() {
-            let pem = std::fs::read(path).map_err(|e| format!("read CA cert: {e}"))?;
-            let cert =
-                reqwest::Certificate::from_pem(&pem).map_err(|e| format!("parse CA cert: {e}"))?;
-            builder = builder.add_root_certificate(cert);
-        } else if api_url.starts_with("https://") {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-    } else if api_url.starts_with("https://") {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("build http client: {e}"))
+    crate::sync::https_client(api_url, ca_cert, std::time::Duration::from_secs(45))
 }
 
 fn ai_chat_url(api_url: &str) -> String {

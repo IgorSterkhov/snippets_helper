@@ -1,4 +1,5 @@
 use crate::db::{queries, DbState};
+use crate::sync::https_client as http_client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -114,29 +115,6 @@ fn sync_settings(state: &State<'_, DbState>) -> Result<(String, String, Option<S
     Ok((url.trim_end_matches('/').to_string(), key, cert))
 }
 
-fn http_client(
-    api_url: &str,
-    ca_cert: Option<&str>,
-    timeout: Duration,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if let Some(path) = ca_cert {
-        if std::path::Path::new(path).is_file() {
-            let pem = std::fs::read(path).map_err(|e| format!("read CA cert: {e}"))?;
-            let cert =
-                reqwest::Certificate::from_pem(&pem).map_err(|e| format!("parse CA cert: {e}"))?;
-            builder = builder.add_root_certificate(cert);
-        } else if api_url.starts_with("https://") {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-    } else if api_url.starts_with("https://") {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("build http client: {e}"))
-}
-
 fn format_request_error(context: &str, err: reqwest::Error) -> String {
     let mut parts = vec![format!("{context}: {err}")];
     if err.is_timeout() {
@@ -154,6 +132,13 @@ fn format_request_error(context: &str, err: reqwest::Error) -> String {
         source = err.source();
     }
     parts.join("\n")
+}
+
+fn admit_item(
+    state: &State<'_, DbState>, kind: &str, uuid: &str, guard: Option<&str>,
+) -> Result<crate::sync::publication::Admission, String> {
+    let computer = hostname::get().unwrap_or_default().to_string_lossy().to_string();
+    crate::sync::publication::admit(&mut state.lock_recover(), &computer, kind, uuid, guard)
 }
 
 async fn parse_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, String> {
@@ -295,9 +280,17 @@ pub async fn create_share_link(
     state: State<'_, DbState>,
     item_type: String,
     item_uuid: String,
+    publication_guard: Option<String>,
 ) -> Result<ShareLink, String> {
-    let (api_url, api_key, ca_cert) = sync_settings(&state)?;
-    let client = http_client(&api_url, ca_cert.as_deref(), Duration::from_secs(20))?;
+    let (api_url, api_key, client) = if item_type == "finance_plan" {
+        let (url, key, ca) = sync_settings(&state)?;
+        let client = http_client(&url, ca.as_deref(), Duration::from_secs(20))?;
+        (url, key, client)
+    } else {
+        let a = admit_item(&state, &item_type, &item_uuid, publication_guard.as_deref())?;
+        let client = crate::sync::https_client_with_pem(&a.url, a.ca.as_deref(), Duration::from_secs(20))?;
+        (a.url, a.key, client)
+    };
     let resp = client
         .post(format!("{api_url}/v1/share-links"))
         .bearer_auth(api_key)
@@ -349,9 +342,11 @@ pub async fn publish_telegraph_page(
     state: State<'_, DbState>,
     item_type: String,
     item_uuid: String,
+    publication_guard: Option<String>,
 ) -> Result<TelegraphPage, String> {
-    let (api_url, api_key, ca_cert) = sync_settings(&state)?;
-    let api_client = http_client(&api_url, ca_cert.as_deref(), Duration::from_secs(45))?;
+    let admission = admit_item(&state, &item_type, &item_uuid, publication_guard.as_deref())?;
+    let api_client = crate::sync::https_client_with_pem(&admission.url, admission.ca.as_deref(), Duration::from_secs(45))?;
+    let (api_url, api_key) = (admission.url, admission.key);
     let prepare_resp = api_client
         .post(format!("{api_url}/v1/share-links/telegraph/prepare"))
         .bearer_auth(&api_key)
@@ -363,6 +358,10 @@ pub async fn publish_telegraph_page(
         .await
         .map_err(|e| format_request_error("prepare Telegra.ph page request failed", e))?;
     let prepared: TelegraphPrepareResponse = parse_json(prepare_resp).await?;
+    if prepared.item_type != item_type || prepared.item_uuid != item_uuid {
+        return Err("Prepared publication does not match selected record".into());
+    }
+    admit_item(&state, &item_type, &item_uuid, publication_guard.as_deref())?;
 
     let telegraph_client = telegraph_http_client()?;
     let access_token = match prepared
@@ -374,6 +373,7 @@ pub async fn publish_telegraph_page(
         Some(token) => token.to_string(),
         None => create_telegraph_account(&telegraph_client, &prepared).await?,
     };
+    admit_item(&state, &item_type, &item_uuid, publication_guard.as_deref())?;
     let published = publish_telegraph_direct(&telegraph_client, &prepared, &access_token).await?;
     let complete = CompleteTelegraphRequest {
         item_type: prepared.item_type,

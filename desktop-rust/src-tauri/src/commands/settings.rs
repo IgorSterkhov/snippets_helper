@@ -1,6 +1,6 @@
 use tauri::State;
 use crate::db::{DbState, queries};
-use crate::sync::client::SyncClient;
+use crate::sync::coordinator::{self, Mode};
 
 #[tauri::command]
 pub fn get_setting(state: State<DbState>, key: String) -> Result<Option<String>, String> {
@@ -37,19 +37,8 @@ pub async fn hide_and_sync(window: tauri::WebviewWindow, state: State<'_, DbStat
         .to_string_lossy()
         .to_string();
 
-    // Read sync settings
-    let (url_opt, key_opt, ca_cert) = {
-        let db = state.lock_recover();
-        let url = queries::get_setting(&db, &computer_id, "sync_api_url").ok().flatten();
-        let key = queries::get_setting(&db, &computer_id, "sync_api_key").ok().flatten();
-        let cert = queries::get_setting(&db, &computer_id, "sync_ca_cert").ok().flatten();
-        (url, key, cert)
-    };
-
-    if let (Some(url), Some(key)) = (url_opt, key_opt) {
-        if let Ok(client) = SyncClient::new(&url, &key, ca_cert.as_deref()) {
-            let _ = client.push(&state.0, &computer_id).await;
-        }
+    if let Err(e) = coordinator::request(&state.0, &computer_id, Mode::PushOnly).await {
+        log::warn!("Tray sync did not complete: {e}");
     }
     Ok(())
 }

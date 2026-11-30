@@ -1,4 +1,11 @@
 import { call } from '../../tauri-api.js';
+import {
+  baselineFromSnapshot,
+  committedSnapshot,
+  errorMessage,
+  expectedRevision,
+  readContentSnapshot,
+} from '../../content-revisions.js';
 
 const RECENT_TASK_KEY = 'ai.recent_task_uuid';
 
@@ -11,7 +18,7 @@ function textIncludes(value, query) {
 }
 
 function commandResult(name, args, status, message, extra = {}) {
-  return {
+  const result = {
     name,
     args,
     status,
@@ -20,6 +27,11 @@ function commandResult(name, args, status, message, extra = {}) {
     item_uuid: extra.itemUuid || null,
     choices: extra.choices || [],
   };
+  if (extra.partial) result.partial = true;
+  if (extra.completedSteps != null) result.completed_steps = extra.completedSteps;
+  if (extra.failedStep) result.failed_step = extra.failedStep;
+  if (extra.continuation) result.continuation = extra.continuation;
+  return result;
 }
 
 function localId(item) {
@@ -109,11 +121,55 @@ async function createTask(command) {
 
   const task = await call('create_task', { title, categoryId: null, statusId: null });
   const taskId = localId(task);
+  let baseline = baselineFromSnapshot(committedSnapshot(task, 'task', taskId));
   const checkboxes = Array.isArray(args.checkboxes) ? args.checkboxes : [];
-  for (const rawText of checkboxes) {
+  let completedSteps = 1;
+  for (let index = 0; index < checkboxes.length; index += 1) {
+    const rawText = checkboxes[index];
     const text = String(rawText || '').trim();
     if (!text) continue;
-    await call('create_task_checkbox', { taskId, parentId: null, text });
+    try {
+      const created = await call('create_task_checkbox', {
+        taskId,
+        parentId: null,
+        text,
+        expectedRevision: expectedRevision(baseline),
+      });
+      baseline = baselineFromSnapshot(committedSnapshot(created, 'task', taskId));
+      completedSteps += 1;
+    } catch (error) {
+      const message = errorMessage(error);
+      const remaining = checkboxes.slice(index)
+        .map(value => String(value || '').trim())
+        .filter(Boolean);
+      localStorage.setItem(RECENT_TASK_KEY, task.uuid);
+      await activateTab('tasks', 'ai:tasks-open', {
+        taskId,
+        taskUuid: task.uuid,
+        title: task.title,
+      });
+      return commandResult(
+        command.name,
+        args,
+        'partial',
+        `Created task ${task.title}, but checkbox ${index + 1} failed: ${message}`,
+        {
+          itemType: 'task',
+          itemUuid: task.uuid,
+          partial: true,
+          completedSteps,
+          failedStep: { type: 'checkbox', index, text, message },
+          continuation: {
+            task_uuid: task.uuid,
+            remaining_checkboxes: remaining,
+            commands: remaining.map(value => ({
+              name: 'add_task_checkbox',
+              args: { task_uuid: task.uuid, text: value },
+            })),
+          },
+        },
+      );
+    }
   }
   localStorage.setItem(RECENT_TASK_KEY, task.uuid);
   await activateTab('tasks', 'ai:tasks-open', {
@@ -138,7 +194,15 @@ async function addTaskCheckbox(command) {
   }
   if (!task) return commandResult(command.name, args, 'failed', 'Task not found.');
 
-  await call('create_task_checkbox', { taskId: localId(task), parentId: null, text });
+  const taskId = localId(task);
+  const baseline = baselineFromSnapshot(await readContentSnapshot('task', task));
+  const created = await call('create_task_checkbox', {
+    taskId,
+    parentId: null,
+    text,
+    expectedRevision: expectedRevision(baseline),
+  });
+  committedSnapshot(created, 'task', taskId);
   localStorage.setItem(RECENT_TASK_KEY, task.uuid);
   await activateTab('tasks', 'ai:tasks-open', {
     taskId: localId(task),
@@ -159,7 +223,10 @@ async function completeTaskCheckbox(command) {
   }
   if (!task) return commandResult(command.name, args, 'failed', 'Task not found.');
 
-  const boxes = await call('list_task_checkboxes', { taskId: localId(task) });
+  const taskId = localId(task);
+  const snapshot = await readContentSnapshot('task', task);
+  const baseline = baselineFromSnapshot(snapshot);
+  const boxes = snapshot.checkboxes || [];
   const checkboxUuid = args.checkbox_uuid || args.item_uuid;
   const query = args.checkbox_query || args.query || args.text || '';
   const matches = boxes.filter(box => {
@@ -174,7 +241,13 @@ async function completeTaskCheckbox(command) {
   if (matches.length === 0) return commandResult(command.name, args, 'failed', 'Checkbox not found.');
 
   const box = matches[0];
-  await call('update_task_checkbox', { id: localId(box), text: box.text || '', isChecked: true });
+  const updated = await call('update_task_checkbox', {
+    id: localId(box),
+    text: box.text || '',
+    isChecked: true,
+    expectedRevision: expectedRevision(baseline),
+  });
+  committedSnapshot(updated, 'task', taskId);
   localStorage.setItem(RECENT_TASK_KEY, task.uuid);
   await activateTab('tasks', 'ai:tasks-open', {
     taskId: localId(task),
@@ -333,7 +406,7 @@ export async function executeAiCommands(commands = []) {
     try {
       results.push(await handler(command));
     } catch (err) {
-      results.push(commandResult(name, commandArgs(command), 'failed', String(err)));
+      results.push(commandResult(name, commandArgs(command), 'failed', errorMessage(err)));
     }
   }
   return results;

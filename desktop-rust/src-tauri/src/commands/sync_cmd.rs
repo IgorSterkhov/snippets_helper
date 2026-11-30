@@ -1,70 +1,33 @@
 use crate::db::{queries, DbState};
-use crate::sync::client::SyncClient;
+use crate::sync::{coordinator::{self, Mode}, https_client};
+use std::time::Duration;
 use serde_json::{json, Value};
 use tauri::State;
 
 #[tauri::command]
-pub async fn trigger_sync(state: State<'_, DbState>) -> Result<Value, String> {
+pub async fn trigger_sync(
+    state: State<'_, DbState>,
+    report_paused: Option<bool>,
+    item_type: Option<String>,
+    item_uuid: Option<String>,
+) -> Result<Value, String> {
     let computer_id = hostname::get()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
 
-    // Read sync settings while holding the lock briefly
-    let (api_url, api_key, ca_cert) = {
-        let conn = state.lock_recover();
-        let url =
-            queries::get_setting(&conn, &computer_id, "sync_api_url").map_err(|e| e.to_string())?;
-        let key =
-            queries::get_setting(&conn, &computer_id, "sync_api_key").map_err(|e| e.to_string())?;
-        let cert =
-            queries::get_setting(&conn, &computer_id, "sync_ca_cert").map_err(|e| e.to_string())?;
-        (url, key, cert)
+    let required = match (item_type.as_deref(), item_uuid) {
+        (None, None) => None,
+        (Some("note"), Some(u)) if !u.is_empty() => Some(("notes", u)),
+        (Some("shortcut"), Some(u)) if !u.is_empty() => Some(("shortcuts", u)),
+        _ => return Err("Invalid sync prerequisite".into()),
     };
-
-    let url = api_url.ok_or("sync_api_url not configured")?;
-    let key = api_key.ok_or("sync_api_key not configured")?;
-
-    let client = SyncClient::new(&url, &key, ca_cert.as_deref())?;
-
-    // Ensure user_id is saved (needed for pull to fill user_id on rows)
-    let needs_user_id = {
-        let conn = state.lock_recover();
-        queries::get_setting(&conn, &computer_id, "sync_user_id")
-            .ok()
-            .flatten()
-            .is_none()
+    let mode = if required.is_some() || report_paused == Some(true) {
+        Mode::Report { full: false, required }
+    } else {
+        Mode::PushPull
     };
-    if needs_user_id {
-        let http = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        if let Ok(resp) = http
-            .get(format!("{}/v1/auth/me", url.trim_end_matches('/')))
-            .bearer_auth(&key)
-            .send()
-            .await
-        {
-            if let Ok(data) = resp.json::<serde_json::Value>().await {
-                if let Some(uid) = data.get("user_id").and_then(|v| v.as_str()) {
-                    let conn = state.lock_recover();
-                    let _ = queries::set_setting(&conn, &computer_id, "sync_user_id", uid);
-                }
-            }
-        }
-    }
-
-    // Push then Pull -- the client manages its own locking internally
-    let push_result = client.push(&state.0, &computer_id).await?;
-    let pull_result = client.pull(&state.0, &computer_id).await?;
-
-    Ok(json!({
-        "push": push_result,
-        "pull": pull_result,
-        "timestamp": chrono::Utc::now().format("%H:%M:%S").to_string(),
-    }))
+    coordinator::request(&state.0, &computer_id, mode).await
 }
 
 #[tauri::command]
@@ -78,29 +41,11 @@ pub async fn register_sync(
         .to_string_lossy()
         .to_string();
 
-    // Build HTTP client that accepts self-signed certs
     let ca_cert = {
         let conn = state.lock_recover();
         queries::get_setting(&conn, &computer_id, "sync_ca_cert").map_err(|e| e.to_string())?
     };
-
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
-    if let Some(ref path) = ca_cert {
-        if std::path::Path::new(path).is_file() {
-            let pem = std::fs::read(path).map_err(|e| format!("read CA cert: {e}"))?;
-            let cert =
-                reqwest::Certificate::from_pem(&pem).map_err(|e| format!("parse CA cert: {e}"))?;
-            builder = builder.add_root_certificate(cert);
-        } else if api_url.starts_with("https://") {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-    } else if api_url.starts_with("https://") {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-
-    let client = builder
-        .build()
-        .map_err(|e| format!("build http client: {e}"))?;
+    let client = https_client(&api_url, ca_cert.as_deref(), Duration::from_secs(30))?;
     let url = format!("{}/v1/auth/register", api_url.trim_end_matches('/'));
 
     let resp = client
@@ -122,12 +67,13 @@ pub async fn register_sync(
 }
 
 #[tauri::command]
-pub async fn check_sync_health(api_url: String) -> Result<bool, String> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
-    if api_url.starts_with("https://") {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
+pub async fn check_sync_health(state: State<'_, DbState>, api_url: String) -> Result<bool, String> {
+    let computer_id = hostname::get().unwrap_or_default().to_string_lossy().to_string();
+    let ca_cert = {
+        let conn = state.lock_recover();
+        queries::get_setting(&conn, &computer_id, "sync_ca_cert").map_err(|e| e.to_string())?
+    };
+    let client = https_client(&api_url, ca_cert.as_deref(), Duration::from_secs(5))?;
     let url = format!("{}/v1/health", api_url.trim_end_matches('/'));
 
     match client.get(&url).send().await {
@@ -257,24 +203,18 @@ pub async fn check_for_update(state: State<'_, DbState>) -> Result<Value, String
 }
 
 #[tauri::command]
-pub async fn force_full_sync(state: State<'_, DbState>) -> Result<Value, String> {
+pub async fn force_full_sync(state: State<'_, DbState>, report_paused: Option<bool>) -> Result<Value, String> {
     let computer_id = hostname::get()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
 
-    // Delete last_sync_at to force full pull (null, not empty string)
-    {
-        let conn = state.lock_recover();
-        conn.execute(
-            "DELETE FROM app_settings WHERE computer_id = ?1 AND setting_key = 'last_sync_at'",
-            rusqlite::params![computer_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    // Now do normal sync
-    trigger_sync(state).await
+    let mode = if report_paused == Some(true) {
+        Mode::Report { full: true, required: None }
+    } else {
+        Mode::FullPull
+    };
+    coordinator::request(&state.0, &computer_id, mode).await
 }
 
 #[tauri::command]
@@ -305,12 +245,7 @@ pub async fn debug_sync(state: State<'_, DbState>) -> Result<Value, String> {
     };
 
     // Check auth
-    let _client = SyncClient::new(&url, &key, ca_cert.as_deref())?;
-    let http = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = https_client(&url, ca_cert.as_deref(), Duration::from_secs(10))?;
 
     let auth_resp = http
         .get(format!("{}/v1/auth/me", url.trim_end_matches('/')))

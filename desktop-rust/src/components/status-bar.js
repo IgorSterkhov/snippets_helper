@@ -116,10 +116,10 @@ export function addSyncLogEntry(entry) {
   if (syncPopupEl) renderSyncPopup();
 }
 
-export async function doSync() {
+export async function doSync(requiredItem) {
   setSyncStatus('syncing');
   try {
-    const result = await call('trigger_sync');
+    const result = await call('trigger_sync', requiredItem || {reportPaused:true});
     const pushTotal = result.push?.total || 0;
     const pullTotal = result.pull?.total || 0;
     let detail = '';
@@ -132,10 +132,15 @@ export async function doSync() {
     addSyncLogEntry({
       timestamp: result.timestamp || new Date().toLocaleTimeString(),
       type: 'success',
+      paused: result.paused || 0,
       push: result.push,
       pull: result.pull,
     });
-    setSyncStatus('ok', detail);
+    if (result.paused) {
+      setSyncStatus('idle', [detail, `${result.paused} paused`].filter(Boolean).join(' · '));
+    } else {
+      setSyncStatus('ok', detail);
+    }
     window.dispatchEvent(new CustomEvent('snippets:sync-complete', { detail: { result } }));
     return result;
   } catch (err) {
@@ -216,12 +221,15 @@ function renderSyncPopup() {
     } else {
       const pushTotal = entry.push?.total || 0;
       const pullTotal = entry.pull?.total || 0;
-      if (pushTotal === 0 && pullTotal === 0) {
+      if (pushTotal === 0 && pullTotal === 0 && entry.paused) {
+        item.textContent = `${entry.timestamp} · ${entry.paused} paused · No other changes`;
+      } else if (pushTotal === 0 && pullTotal === 0) {
         item.innerHTML = `<span class="sb-popup-ts">${entry.timestamp}</span> <span class="sb-dot-inline sb-dot-idle"></span> Nothing to sync`;
       } else {
         const parts = [];
         if (pushTotal > 0) parts.push('↑ ' + fmtMap(entry.push.pushed));
         if (pullTotal > 0) parts.push('↓ ' + fmtMap(entry.pull.pulled));
+        if (entry.paused) parts.push(Number(entry.paused) + ' paused');
         item.innerHTML = `<span class="sb-popup-ts">${entry.timestamp}</span> <span class="sb-dot-inline sb-dot-ok"></span> ${parts.join(' · ')}`;
 
         // Expandable details

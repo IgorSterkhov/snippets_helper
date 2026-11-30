@@ -7,6 +7,14 @@ import { renderPinnedChips, renderFilterDropdown } from './dropdown.js';
 import { helpButton } from '../sql/sql-help.js';
 import { TASKS_HELP_HTML } from './help-content.js';
 import { installTaskDnd, commitCardMetaChange, commitCardReorder, commitCheckboxReorder, commitPinnedChipReorder } from './dnd.js';
+import {
+  anyTaskDirty,
+  loadTaskAggregate,
+  markAllDirtyTaskIssues,
+  registerCreatedTask,
+  taskIsDirty,
+  taskModel,
+} from './task-editing.js';
 
 // ── Module-level state ──────────────────────────────────────
 
@@ -47,10 +55,15 @@ const TASK_SYNC_TABLES = new Set([
 
 let syncRefreshListenerInstalled = false;
 let aiTaskListenerInstalled = false;
+let nativeTaskListenerInstalled = false;
 
 // ── Public init ─────────────────────────────────────────────
 
 export async function init(container) {
+  if (state.root?.isConnected && anyTaskDirty()) {
+    markAllDirtyTaskIssues('Tasks were not reloaded because an unsaved task draft is still open.');
+    return;
+  }
   state.root = container;
   container.innerHTML = '';
 
@@ -88,6 +101,7 @@ export async function init(container) {
   await resetCollapseState();
   await renderAll();
   installSyncRefreshListener();
+  installNativeTaskListener();
   installAiTaskListener();
 
   // Pointer-based DnD: card → dropdown item / card → card / checkbox → row.
@@ -95,22 +109,22 @@ export async function init(container) {
   // we pass the full ordered-ids list for the backend reorder_tasks call.
   installTaskDnd(container, {
     onTaskMetaChange: async (taskId, kind, newId) => {
-      await commitCardMetaChange(state, taskId, kind, newId);
-      await reloadTasks();
+      if (await commitCardMetaChange(state, taskId, kind, newId)) await reloadTasks();
     },
     onTaskReorderCommit: async (_draggedId, orderedIds) => {
-      await commitCardReorder(state, _draggedId, orderedIds);
-      await reloadTasks();
+      if (await commitCardReorder(state, _draggedId, orderedIds)) await reloadTasks();
     },
     onCheckboxReorderCommit: async (taskId, draggedId, orderedIds, nestUnder) => {
-      await commitCheckboxReorder(taskId, draggedId, orderedIds, nestUnder);
+      if (!(await commitCheckboxReorder(taskId, draggedId, orderedIds, nestUnder))) return false;
       invalidateCheckboxCache(taskId);
       await renderTaskList();
       focusAfterReload(`[data-cb-id="${draggedId}"] .tcb-text[contenteditable="true"]`);
+      return true;
     },
     onPinnedReorderCommit: async (orderedPinnedIds) => {
-      await commitPinnedChipReorder(state, orderedPinnedIds);
+      if (!(await commitPinnedChipReorder(state, orderedPinnedIds))) return false;
       await reloadTasks();
+      return true;
     },
   });
 }
@@ -122,6 +136,26 @@ function installSyncRefreshListener() {
     const result = event.detail?.result || {};
     if (!syncResultTouchesTasks(result)) return;
     if (!state.root) return;
+    if (anyTaskDirty()) {
+      markAllDirtyTaskIssues('Tasks changed during sync. Your unsaved draft is still open and will keep its original revision.');
+      return;
+    }
+    invalidateAllCheckboxCache();
+    await reloadAll();
+  });
+}
+
+function installNativeTaskListener() {
+  if (nativeTaskListenerInstalled) return;
+  nativeTaskListenerInstalled = true;
+  window.addEventListener('agent:content-changed', async (event) => {
+    if (!state.root) return;
+    const kind = event.detail?.kind;
+    if (kind && !['task', 'checkbox', 'task_link'].includes(kind)) return;
+    if (anyTaskDirty()) {
+      markAllDirtyTaskIssues('This task changed elsewhere. Your unsaved draft is still open; the next save will check its original revision.');
+      return;
+    }
     invalidateAllCheckboxCache();
     await reloadAll();
   });
@@ -302,15 +336,26 @@ async function loadPinned() {
 }
 
 export async function reloadAll() {
+  if (anyTaskDirty()) {
+    markAllDirtyTaskIssues('Tasks were not reloaded because an unsaved task draft is still open.');
+    return false;
+  }
   await Promise.all([loadCategories(), loadStatuses()]);
   await loadTasks();
   await loadPinned();
-  await renderAll();
+  await renderAll(true);
+  return true;
 }
 
 export async function reloadTasks() {
+  if (anyTaskDirty()) {
+    markAllDirtyTaskIssues('Tasks were not reloaded because an unsaved task draft is still open.');
+    return false;
+  }
   await loadTasks();
   await loadPinned();
+  if (!(await preloadTaskAggregates([...state.tasks, ...state.pinned], true))) return false;
+  synchronizeTaskModels();
   if (state.expandedTaskId != null) {
     state.selectedTask = findTaskById(state.expandedTaskId)
       || (state.selectedTask && state.selectedTask.id === state.expandedTaskId ? state.selectedTask : null);
@@ -319,11 +364,20 @@ export async function reloadTasks() {
   renderPinnedStrip();
   // Dropdowns may need to show/hide the "None" item as orphan counts change.
   renderDropdowns();
+  return true;
 }
 
 // ── Render ──────────────────────────────────────────────────
 
-async function renderAll() {
+async function renderAll(force = false) {
+  if (!(await preloadTaskAggregates([...state.tasks, ...state.pinned], force))) {
+    const scroll = state.root.querySelector('#tasks-cards-scroll');
+    if (scroll && scroll.childElementCount === 0) {
+      scroll.appendChild(el('div', { class: 'tasks-empty', text: 'Tasks could not be opened from a verified snapshot.' }));
+    }
+    return false;
+  }
+  synchronizeTaskModels();
   renderPinnedStrip();
   renderDropdowns();
   renderLayoutToggle();
@@ -349,6 +403,10 @@ function renderDropdowns() {
     noneCount: state.orphanCatCount,
     tasks: state.tasks,
     onPick: (val) => {
+      if (anyTaskDirty()) {
+        markAllDirtyTaskIssues('Filters were not changed because an unsaved task draft is still open.');
+        return;
+      }
       state.filter.category = val;
       reloadTasks();
     },
@@ -362,6 +420,10 @@ function renderDropdowns() {
     noneCount: state.orphanStatusCount,
     tasks: state.tasks,
     onPick: (val) => {
+      if (anyTaskDirty()) {
+        markAllDirtyTaskIssues('Filters were not changed because an unsaved task draft is still open.');
+        return;
+      }
       state.filter.status = val;
       reloadTasks();
     },
@@ -412,9 +474,15 @@ function applyLayoutMode() {
   scroll.classList.add(state.layoutMode);
 }
 
-async function renderTaskList() {
+async function renderTaskList({ allowDirtyTaskId = null } = {}) {
   const scroll = state.root.querySelector('#tasks-cards-scroll');
   if (!scroll) return;
+  if (anyTaskDirty() && allowDirtyTaskId == null && scroll.childElementCount > 0) {
+    markAllDirtyTaskIssues('This view was not redrawn because an unsaved task draft is still open.');
+    return false;
+  }
+  if (!(await preloadTaskAggregates([...state.tasks, ...state.pinned]))) return false;
+  synchronizeTaskModels();
   scroll.innerHTML = '';
   if (state.layoutMode === 'focus') {
     await renderFocusView(scroll);
@@ -467,6 +535,27 @@ async function renderTaskList() {
     }
   }
   recordCurrentTaskView();
+  return true;
+}
+
+async function preloadTaskAggregates(models, force = false) {
+  const unique = new Map((models || []).filter(Boolean).map(model => [Number(model.id), model]));
+  let complete = true;
+  for (const model of unique.values()) {
+    try {
+      await loadTaskAggregate(model, { force });
+    } catch (error) {
+      complete = false;
+      showToast('Failed to load task snapshot: ' + (error?.message || error), 'error');
+    }
+  }
+  return complete;
+}
+
+function synchronizeTaskModels() {
+  state.tasks = state.tasks.map(task => taskModel(task.id, task));
+  state.pinned = state.pinned.map(task => taskModel(task.id, task));
+  if (state.selectedTask) state.selectedTask = taskModel(state.selectedTask.id, state.selectedTask);
 }
 
 async function renderFocusView(scroll) {
@@ -571,8 +660,13 @@ function renderFocusRow(task) {
   if (task.is_pinned) row.appendChild(el('span', { class: 'tasks-focus-pin', text: '📌' }));
 
   row.addEventListener('click', async () => {
+    if (anyTaskDirty() && Number(state.expandedTaskId) !== Number(task.id)) {
+      markAllDirtyTaskIssues('Finish or discard the unsaved task draft before opening another task.');
+      return;
+    }
+    await loadTaskAggregate(task, { force: true });
     state.expandedTaskId = task.id;
-    state.selectedTask = task;
+    state.selectedTask = taskModel(task.id, task);
     state.focusCardExpanded = false;
     await renderTaskList();
   });
@@ -620,6 +714,12 @@ async function renderFocusRightPane(right) {
 }
 
 async function showSelectedTaskInList(task) {
+  if (anyTaskDirty() && Number(state.expandedTaskId) !== Number(task.id)) {
+    markAllDirtyTaskIssues('Finish or discard the unsaved task draft before navigating away.');
+    return false;
+  }
+  await loadTaskAggregate(task, { force: true });
+  task = taskModel(task.id, task);
   state.filter.category = task.category_id == null ? 'none' : String(task.category_id);
   state.filter.status = task.status_id == null ? 'none' : String(task.status_id);
   state.expandedTaskId = task.id;
@@ -628,32 +728,52 @@ async function showSelectedTaskInList(task) {
   state.focusSearch = '';
   await reloadTasks();
   recordCurrentTaskView();
+  return true;
 }
 
 // ── Expand / collapse ───────────────────────────────────────
 
 async function toggleExpanded(id) {
+  const openingRestoredDraft = state.expandedTaskId !== id && taskIsDirty(id);
+  if (anyTaskDirty() && !openingRestoredDraft) {
+    markAllDirtyTaskIssues('Finish or discard the unsaved task draft before changing the task view.');
+    return false;
+  }
+  if (state.expandedTaskId !== id) {
+    const task = findTaskById(id);
+    if (task) await loadTaskAggregate(task, { force: true });
+    synchronizeTaskModels();
+  }
   state.expandedTaskId = state.expandedTaskId === id ? null : id;
-  await renderTaskList();
+  return renderTaskList({ allowDirtyTaskId: openingRestoredDraft ? id : null });
 }
 
 export async function openExpanded(id, taskSnapshot = null) {
+  const openingRestoredDraft = Number(state.expandedTaskId) !== Number(id) && taskIsDirty(id);
+  if (anyTaskDirty() && Number(state.expandedTaskId) !== Number(id) && !openingRestoredDraft) {
+    markAllDirtyTaskIssues('Finish or discard the unsaved task draft before opening another task.');
+    return false;
+  }
+  const source = taskSnapshot || findTaskById(id);
+  if (source) await loadTaskAggregate(source, { force: true });
+  synchronizeTaskModels();
   state.expandedTaskId = id;
-  if (taskSnapshot) state.selectedTask = taskSnapshot;
+  if (source) state.selectedTask = taskModel(id, source);
   if (taskSnapshot?.uuid) localStorage.setItem('ai.recent_task_uuid', taskSnapshot.uuid);
   if (state.layoutMode === 'focus') {
     state.focusCardExpanded = false;
-    await renderTaskList();
+    await renderTaskList({ allowDirtyTaskId: openingRestoredDraft ? id : null });
     recordCurrentTaskView();
-    return;
+    return true;
   }
-  await renderTaskList();
+  await renderTaskList({ allowDirtyTaskId: openingRestoredDraft ? id : null });
   recordCurrentTaskView();
   // Ensure card is scrolled into view.
   setTimeout(() => {
     const card = state.root.querySelector(`[data-task-id="${id}"]`);
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, 50);
+  return true;
 }
 
 async function openTaskFromViewHistory(detail) {
@@ -699,6 +819,10 @@ function recordCurrentTaskView() {
 // ── Actions ─────────────────────────────────────────────────
 
 async function onNewTask() {
+  if (anyTaskDirty()) {
+    markAllDirtyTaskIssues('Finish or discard the unsaved task draft before creating another task.');
+    return;
+  }
   try {
     const catId = state.filter.category !== 'all' && state.filter.category !== 'none'
       ? parseInt(state.filter.category, 10)
@@ -711,8 +835,9 @@ async function onNewTask() {
       categoryId: catId,
       statusId: stId,
     });
+    const created = registerCreatedTask(t);
     state.expandedTaskId = t.id;
-    state.selectedTask = t;
+    state.selectedTask = created.working.model;
     state.focusCardExpanded = state.layoutMode !== 'focus';
     await reloadTasks();
   } catch (e) {
@@ -722,6 +847,10 @@ async function onNewTask() {
 
 async function onSetLayoutMode(mode) {
   if (!['one-col', 'two-col', 'focus'].includes(mode)) return;
+  if (anyTaskDirty()) {
+    markAllDirtyTaskIssues('Layout was not changed because an unsaved task draft is still open.');
+    return;
+  }
   const wasFocus = state.layoutMode === 'focus';
   state.layoutMode = mode;
   if (mode === 'focus') {

@@ -35,7 +35,7 @@ fn parse_dt_opt(s: &str) -> Option<NaiveDateTime> {
         })
 }
 
-fn parse_dt(s: &str) -> NaiveDateTime {
+pub(crate) fn parse_dt(s: &str) -> NaiveDateTime {
     parse_dt_opt(s).unwrap_or_default()
 }
 
@@ -195,16 +195,17 @@ pub fn set_shortcut_pinned(conn: &Connection, id: i64, is_pinned: bool) -> Resul
 
 pub fn reorder_pinned_shortcuts(conn: &Connection, ids_in_order: &[i64]) -> Result<()> {
     let now = now_str();
-    let tx = conn.unchecked_transaction()?;
+    // Join a guarded caller transaction; retain standalone atomicity.
+    let tx = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     for (idx, id) in ids_in_order.iter().enumerate() {
-        tx.execute(
+        conn.execute(
             "UPDATE shortcuts
              SET pinned_sort_order = ?1, updated_at = ?2, sync_status = 'pending'
              WHERE id = ?3 AND is_pinned = 1 AND sync_status != 'deleted'",
             params![idx as i32, now, id],
         )?;
     }
-    tx.commit()?;
+    if let Some(tx) = tx { tx.commit()?; }
     Ok(())
 }
 
@@ -528,12 +529,28 @@ pub fn move_note_folder(
     Ok(())
 }
 
-pub fn delete_note_folder(conn: &Connection, id: i64) -> Result<()> {
+pub fn delete_note_folder(conn: &Connection, id: i64) -> std::result::Result<(), String> {
+    let storage = |err: rusqlite::Error| err.to_string();
+    let tx = if conn.is_autocommit() { Some(conn.unchecked_transaction().map_err(storage)?) } else { None };
+    let may_delete: Option<bool> = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM note_folders WHERE parent_id=f.id AND sync_status!='deleted')
+         FROM note_folders f WHERE f.id=?1 AND f.sync_status!='deleted'",
+        [id], |r|r.get(0)).optional().map_err(storage)?;
+    match may_delete {
+        None => return Err("Folder is no longer available; refresh Notes.".into()),
+        Some(false) => return Err("Move the subfolders before deleting this folder.".into()),
+        Some(true) => {}
+    }
     let now = now_str();
+    conn.execute(
+        "UPDATE notes SET sync_status='deleted',updated_at=?1 WHERE folder_id=?2 AND sync_status!='deleted'",
+        params![now,id],
+    ).map_err(storage)?;
     conn.execute(
         "UPDATE note_folders SET sync_status = 'deleted', updated_at = ?1 WHERE id = ?2",
         params![now, id],
-    )?;
+    ).map_err(storage)?;
+    if let Some(tx) = tx { tx.commit().map_err(storage)?; }
     Ok(())
 }
 
@@ -628,16 +645,16 @@ pub fn update_note(
 
 pub fn reorder_pinned_notes(conn: &Connection, ids_in_order: &[i64]) -> Result<()> {
     let now = now_str();
-    let tx = conn.unchecked_transaction()?;
+    let tx = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     for (idx, id) in ids_in_order.iter().enumerate() {
-        tx.execute(
+        conn.execute(
             "UPDATE notes
              SET pinned_sort_order = ?1, updated_at = ?2, sync_status = 'pending'
              WHERE id = ?3 AND is_pinned = 1 AND sync_status != 'deleted'",
             params![idx as i32, now, id],
         )?;
     }
-    tx.commit()?;
+    if let Some(tx) = tx { tx.commit()?; }
     Ok(())
 }
 
@@ -893,6 +910,9 @@ pub fn get_setting(conn: &Connection, computer_id: &str, key: &str) -> Result<Op
 }
 
 pub fn set_setting(conn: &Connection, computer_id: &str, key: &str, value: &str) -> Result<()> {
+    if key == crate::agent::ui::TRUSTED_WRITES_KEY {
+        return Err(rusqlite::Error::InvalidParameterName("Reserved agent permission".into()));
+    }
     conn.execute(
         "INSERT INTO app_settings (computer_id, setting_key, setting_value)
          VALUES (?1, ?2, ?3)
@@ -2839,6 +2859,15 @@ pub fn upsert_from_server(conn: &Connection, table: &str, rows: &[Value]) -> Res
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
+        // Do not recreate already absent notes/folders as locally pending
+        // deletions when the server echoes an acknowledged tombstone.
+        if matches!(table, "notes" | "note_folders") && obj.get("is_deleted").and_then(Value::as_bool)==Some(true) {
+            if let Some(uuid)=obj.get("uuid").and_then(Value::as_str) {
+                let exists:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE uuid=?1)"),[uuid],|r|r.get(0))?;
+                if !exists {continue;}
+            }
+        }
+
         if table == "finance_transactions" {
             if let (Some(uuid), Some(source), Some(source_fingerprint)) = (
                 obj.get("uuid").and_then(|v| v.as_str()),
@@ -3461,6 +3490,16 @@ pub fn reorder_tasks(conn: &Connection, ids: &[i64]) -> Result<()> {
 
 pub fn delete_task(conn: &Connection, id: i64) -> Result<()> {
     let now = now_str();
+    // The native caller's guarded IMMEDIATE transaction records explicit
+    // deletion intent for the complete current aggregate. Sync must never
+    // upload live children of an offline-deleted parent. Keep older tombstone
+    // witnesses/timestamps unchanged (they may already be in flight).
+    for table in ["task_checkboxes", "task_links"] {
+        conn.execute(
+            &format!("UPDATE {table} SET sync_status='deleted',updated_at=?1 WHERE task_id=?2 AND sync_status!='deleted'"),
+            params![now, id],
+        )?;
+    }
     conn.execute(
         "UPDATE tasks SET sync_status = 'deleted', updated_at = ?1 WHERE id = ?2",
         params![now, id],

@@ -7,22 +7,45 @@ import { enhanceMarkdownFigures } from '../components/markdown-figures.js';
 import { installWrappedChipDnd } from '../components/wrapped-chip-dnd.js';
 import { openShareLinkModal } from '../components/share-link-modal.js';
 import { doSync } from '../components/status-bar.js';
+import {
+  baselineFromDraft,
+  baselineFromSnapshot,
+  committedSnapshot,
+  draftEnvelope,
+  draftMatchesIdentity,
+  draftMatchesBaseline,
+  errorMessage,
+  expectedRevision,
+  expectedRevisions,
+  readContentSnapshot,
+} from '../content-revisions.js';
 
 let root = null;
 let folders = [];
 let notes = [];
 let pinnedNotes = [];
+let pinnedNoteBaselines = new Map();
 let selectedFolderId = null;
 let editingNote = null; // null = list view, object = editing
+let editingNoteBaseline = null;
+let editingNoteSourceDraftKey = null;
+let noteEditorSession = 0;
+let noteNavigationRequest = 0;
+let noteSavePromise = null;
+let noteConflictMessage = '';
 let previewMode = false;
 let expandedFolderIds = new Set();
 let expandedNoteIdx = null;
 let expandMultiplier = 4;
 let aiNoteListenerInstalled = false;
+let noteContentListenerInstalled = false;
 let activeFolderDrag = null;
 let activeFolderPaneResize = null;
 let activeFolderContextMenu = null;
 let folderPaneWidth = 260;
+const NOTE_EDIT_DRAFT_PREFIX = 'note_editor_draft_edit_v1_';
+const NOTE_RECOVERY_DRAFT_PREFIX = 'note_editor_draft_recovery_v1_';
+const NOTE_NEW_DRAFT_KEY = 'note_editor_draft_new_v1';
 
 const FOLDER_DRAG_START_PX = 5;
 const FOLDER_DROP_EDGE_RATIO = 0.28;
@@ -43,6 +66,7 @@ export async function init(container) {
   } catch {}
 
   installAiNoteListener();
+  installNoteContentListener();
   loadFolders();
 }
 
@@ -206,8 +230,18 @@ async function loadPinnedNotes() {
     const results = await Promise.all(
       folders.map(f => call('list_notes', { folderId: f.id }).catch(() => []))
     );
-    pinnedNotes = results
+    const listedPinned = results
       .flat()
+      .filter(n => n && n.is_pinned);
+    const snapshots = await Promise.all(
+      listedPinned.map(note => readContentSnapshot('note', note))
+    );
+    pinnedNoteBaselines = new Map(snapshots.map(snapshot => [
+      Number(snapshot.model.id),
+      baselineFromSnapshot(snapshot),
+    ]));
+    pinnedNotes = snapshots
+      .map(snapshot => snapshot.model)
       .filter(n => n && n.is_pinned)
       .sort((a, b) => (
         (Number(a.pinned_sort_order) || 0) - (Number(b.pinned_sort_order) || 0)
@@ -215,6 +249,7 @@ async function loadPinnedNotes() {
       ));
   } catch {
     pinnedNotes = [];
+    pinnedNoteBaselines = new Map();
   }
   renderPinnedChips();
 }
@@ -245,7 +280,6 @@ function renderPinnedChips() {
         delete chip.dataset.dragSuppressClick;
         return;
       }
-      if (n.folder_id != null) selectedFolderId = n.folder_id;
       openEditor(n);
     });
     row.appendChild(chip);
@@ -256,8 +290,20 @@ function renderPinnedChips() {
     placeholderClass: 'notes-chip-dnd-placeholder',
     sourceClass: 'notes-chip-dnd-source',
     onReorder: async (ids) => {
-      await call('reorder_pinned_notes', { ids });
-      await loadPinnedNotes();
+      try {
+        const baselines = ids.map(id => pinnedNoteBaselines.get(Number(id)));
+        if (baselines.some(baseline => !baseline)) {
+          throw new Error('Displayed pinned-note revisions are no longer available');
+        }
+        await call('reorder_pinned_notes', {
+          ids,
+          expectedRevisions: expectedRevisions(baselines),
+        });
+      } catch (err) {
+        showToast('Failed to reorder pinned notes: ' + errorMessage(err), 'error');
+      } finally {
+        await loadPinnedNotes();
+      }
     },
   });
 }
@@ -317,11 +363,14 @@ async function loadFolders() {
     renderFolders();
     await loadPinnedNotes();
     if (folders.length && !selectedFolderId) {
-      selectFolder(folders[0].id);
+      await selectFolder(folders[0].id);
     } else if (selectedFolderId) {
       const still = folders.find(f => f.id === selectedFolderId);
-      if (still) selectFolder(selectedFolderId);
-      else if (folders.length) selectFolder(folders[0].id);
+      if (still) {
+        if (!editingNote) await loadNotes();
+      } else if (folders.length) {
+        await selectFolder(folders[0].id);
+      }
       else { selectedFolderId = null; renderRightEmpty(); }
     } else {
       renderRightEmpty();
@@ -736,13 +785,37 @@ function cleanupFolderDrag() {
   activeFolderDrag = null;
 }
 
-function selectFolder(id) {
+async function selectFolder(id) {
+  const request = ++noteNavigationRequest;
+  const previousEditor = editingNote;
+  const previousSession = noteEditorSession;
+  const previousSnapshot = previousEditor ? noteEditorSnapshot() : null;
+  if (previousEditor && isNoteDirty()) {
+    if (!(await confirmDiscardNoteChanges())) return false;
+    if (!noteNavigationStillCurrent(request, previousEditor, previousSession, previousSnapshot)) return false;
+  }
+  let loaded;
+  try {
+    loaded = await call('list_notes', { folderId: id });
+  } catch (err) {
+    showToast('Failed to load notes: ' + errorMessage(err), 'error');
+    return false;
+  }
+  if (!noteNavigationStillCurrent(request, previousEditor, previousSession, previousSnapshot)) {
+    if (editingNote === previousEditor && noteEditorSession === previousSession) {
+      showNoteConflict('Navigation cancelled because this note changed while the folder was loading.');
+    }
+    return false;
+  }
+  if (previousEditor) discardCurrentNoteEditorState();
+  noteEditorSession += 1;
   selectedFolderId = id;
-  editingNote = null;
+  notes = loaded;
   previewMode = false;
   expandedNoteIdx = null;
   renderFolders();
-  loadNotes();
+  renderNotesList();
+  return true;
 }
 
 async function onAddFolder(parentId) {
@@ -858,9 +931,11 @@ async function onRenameFolder(folder) {
 
 async function onDeleteFolder(folder) {
   try {
+    const question = document.createElement('p');
+    question.textContent = `Delete folder "${folder.name}" and its notes? Move any subfolders first.`;
     await showModal({
       title: 'Delete Folder',
-      body: `Delete folder "${folder.name}" and all its notes?`,
+      body: question,
       onConfirm: async () => {
         await call('delete_note_folder', { id: folder.id });
         showToast('Folder deleted', 'success');
@@ -875,11 +950,16 @@ async function onDeleteFolder(folder) {
 
 async function loadNotes() {
   if (!selectedFolderId) { renderRightEmpty(); return; }
+  const folderId = selectedFolderId;
   try {
-    notes = await call('list_notes', { folderId: selectedFolderId });
-    renderNotesList();
+    const loaded = await call('list_notes', { folderId });
+    if (selectedFolderId !== folderId) return false;
+    notes = loaded;
+    if (!editingNote) renderNotesList();
+    return true;
   } catch (e) {
     showToast('Failed to load notes: ' + e, 'error');
+    return false;
   }
 }
 
@@ -899,12 +979,7 @@ function installAiNoteListener() {
     try {
       const target = await findNoteForAi(event.detail || {});
       if (target) {
-        selectedFolderId = target.folder_id;
-        editingNote = null;
-        previewMode = false;
-        notes = await call('list_notes', { folderId: selectedFolderId });
-        renderFolders();
-        renderNotesList();
+        await selectFolder(target.folder_id);
       }
     } catch (err) {
       showToast('Failed to search notes from AI: ' + err, 'error');
@@ -919,6 +994,56 @@ function installAiNoteListener() {
     } catch (err) {
       showToast('Failed to restore note view: ' + err, 'error');
     }
+  });
+}
+
+function installNoteContentListener() {
+  if (noteContentListenerInstalled) return;
+  noteContentListenerInstalled = true;
+  const refresh = async () => {
+    if (!root) return;
+    const editor = editingNote;
+    if (editor && isNoteDirty()) {
+      noteConflictMessage = 'This note changed elsewhere. Your draft is still open; save will check the original revision.';
+      showNoteConflict(noteConflictMessage);
+      return;
+    }
+    if (editor) {
+      const session = noteEditorSession;
+      let snapshot;
+      try {
+        snapshot = await readContentSnapshot('note', editor);
+      } catch (err) {
+        if (noteEditorSession === session && editingNote === editor) {
+          showNoteConflict('Failed to refresh this note: ' + errorMessage(err));
+        }
+        return;
+      }
+      if (noteEditorSession !== session || editingNote !== editor) return;
+      if (isNoteDirty()) {
+        showNoteConflict('This note changed elsewhere. Your draft is still open; save will check the original revision.');
+        return;
+      }
+      editingNote = { ...snapshot.model };
+      editingNoteBaseline = baselineFromSnapshot(snapshot);
+      noteConflictMessage = '';
+      notes = notes.map(note => Number(note.id) === Number(snapshot.model.id) ? snapshot.model : note);
+      renderEditor();
+      await loadPinnedNotes();
+      return;
+    }
+    await loadNotes();
+    await loadPinnedNotes();
+  };
+  window.addEventListener('snippets:sync-complete', refresh);
+  window.addEventListener('agent:content-changed', refresh);
+  window.addEventListener('resolution:notes', async () => {
+    if (!root) return;
+    // A restored copy may have needed a new folder. Refresh the tree only;
+    // never navigate away from a draft to display the recovered record.
+    try { folders = await call('list_note_folders'); renderFolders(); }
+    catch (err) { showToast('Could not refresh folders: '+errorMessage(err),'error'); }
+    await refresh();
   });
 }
 
@@ -965,10 +1090,7 @@ async function openNoteFromAi(detail) {
     showToast('AI note target not found', 'error');
     return;
   }
-  selectedFolderId = target.folder_id;
-  notes = await call('list_notes', { folderId: selectedFolderId });
-  renderFolders();
-  openEditor(target);
+  await openEditor(target);
 }
 
 async function openNoteFromViewHistory(detail) {
@@ -977,10 +1099,7 @@ async function openNoteFromViewHistory(detail) {
     showToast('Note from history was deleted', 'error');
     return;
   }
-  selectedFolderId = target.folder_id;
-  notes = await call('list_notes', { folderId: selectedFolderId });
-  renderFolders();
-  openEditor(target);
+  await openEditor(target);
 }
 
 function renderRightEmpty() {
@@ -1084,8 +1203,35 @@ function renderNotesList() {
 
 // ── Note editor ─────────────────────────────────────────────
 
-function onNewNote() {
-  editingNote = { id: null, title: '', content: '', is_pinned: false, folder_id: selectedFolderId };
+async function onNewNote() {
+  if (!(await leaveCurrentNoteEditor())) return;
+  const requestSession = ++noteEditorSession;
+  const savedDraft = readNewNoteDraft();
+  let restore = false;
+  if (savedDraft) {
+    const body = el('p', { text: 'Found an unsaved local note draft. Restoring it creates a new copy in the current profile.' });
+    try {
+      await showModal({
+        title: 'Unsaved note draft',
+        body,
+        cancelText: 'Start empty',
+        confirmText: 'Restore new copy',
+        onConfirm: () => { restore = true; },
+        extraActions: [{ text: 'Discard draft', className: 'btn-danger', onClick: () => { clearNewNoteDraft(); return true; } }],
+      });
+    } catch {}
+  }
+  if (noteEditorSession !== requestSession || editingNote) return;
+  editingNote = {
+    id: null,
+    title: restore ? String(savedDraft.snapshot.title || '') : '',
+    content: restore ? String(savedDraft.snapshot.content || '') : '',
+    is_pinned: false,
+    folder_id: selectedFolderId,
+  };
+  editingNoteBaseline = null;
+  editingNoteSourceDraftKey = null;
+  noteConflictMessage = '';
   previewMode = false;
   renderEditor();
 }
@@ -1095,13 +1241,317 @@ function hasMarkdownMarkers(text) {
   return /^#{1,6}\s|^\*\*|^- |\*\*|```|^\|.*\||!\[[^\]]*]\(/m.test(text);
 }
 
-function openEditor(note) {
-  editingNote = { ...note };
+async function openEditor(note) {
+  const request = ++noteNavigationRequest;
+  const previousEditor = editingNote;
+  const previousSession = noteEditorSession;
+  const previousSnapshot = previousEditor ? noteEditorSnapshot() : null;
+  if (previousEditor && isNoteDirty()) {
+    if (!(await confirmDiscardNoteChanges())) return false;
+    if (!noteNavigationStillCurrent(request, previousEditor, previousSession, previousSnapshot)) return false;
+  }
+  let snapshot;
+  try {
+    snapshot = await readContentSnapshot('note', note);
+  } catch (err) {
+    showToast('Failed to open note: ' + errorMessage(err), 'error');
+    return false;
+  }
+  if (!noteNavigationStillCurrent(request, previousEditor, previousSession, previousSnapshot)) {
+    if (editingNote === previousEditor && noteEditorSession === previousSession) {
+      showNoteConflict('Navigation cancelled because this note changed while the destination was loading.');
+    }
+    return false;
+  }
+  const currentBaseline = baselineFromSnapshot(snapshot);
+  const draftEntry = findNoteDraft(currentBaseline);
+  const savedDraft = draftEntry?.draft || null;
+  const matchingDraft = savedDraft && draftMatchesIdentity(savedDraft, currentBaseline);
+  let restoredBaseline = null;
+  if (matchingDraft && !isNoteRecoveryDraftKey(draftEntry.key)) {
+    try { restoredBaseline = baselineFromDraft(savedDraft, 'note'); } catch {}
+  }
+  let recoveryChoice = null;
+  if (savedDraft && !restoredBaseline) {
+    recoveryChoice = await chooseUnsafeNoteDraft(savedDraft, noteEditorSnapshotFromModel(snapshot.model));
+    if (!noteNavigationStillCurrent(request, previousEditor, previousSession, previousSnapshot)) return false;
+    if (recoveryChoice === 'current' && !archiveUnsafeNoteDraft(draftEntry.key, currentBaseline)) {
+      showToast('Could not protect the local draft. The current note was not opened.', 'error');
+      return false;
+    }
+  }
+
+  if (previousEditor) discardCurrentNoteEditorState();
+  noteEditorSession += 1;
+  if (snapshot.model.folder_id != null && selectedFolderId !== snapshot.model.folder_id) {
+    selectedFolderId = snapshot.model.folder_id;
+    renderFolders();
+  }
+  editingNoteBaseline = currentBaseline;
+  editingNoteSourceDraftKey = null;
+  if (savedDraft && !restoredBaseline) {
+    const sourceDraftKey = draftEntry.key;
+    if (recoveryChoice === 'discard') clearNoteDraftByKey(sourceDraftKey);
+    if (recoveryChoice === 'recover') {
+      editingNote = {
+        id: null,
+        uuid: null,
+        folder_id: snapshot.model.folder_id,
+        title: String(savedDraft.snapshot.title || ''),
+        content: String(savedDraft.snapshot.content || ''),
+        is_pinned: !!savedDraft.snapshot.is_pinned,
+      };
+      editingNoteBaseline = null;
+      editingNoteSourceDraftKey = sourceDraftKey;
+      noteConflictMessage = 'Recovered as a new copy. The current saved note will not be changed.';
+      previewMode = !!editingNote.content.trim();
+      renderEditor();
+      return true;
+    }
+    editingNote = { ...snapshot.model };
+  } else if (restoredBaseline) {
+    editingNoteBaseline = restoredBaseline;
+    editingNoteSourceDraftKey = draftEntry.key;
+    editingNote = { ...restoredBaseline.snapshot.model, ...savedDraft.snapshot };
+  } else {
+    editingNote = { ...snapshot.model };
+  }
+  noteConflictMessage = '';
+  if (savedDraft && !draftMatchesIdentity(savedDraft, currentBaseline)) {
+    noteConflictMessage = 'Saved draft needs manual rebase and was not restored.';
+  } else if (savedDraft && !draftMatchesBaseline(savedDraft, currentBaseline)) {
+    noteConflictMessage = 'This draft is based on an older revision. Save will check it before replacing newer content.';
+  }
   // Always open existing notes in preview — double-click switches to edit.
   // Empty notes fall back to edit so the user can type straight away.
-  previewMode = !!(note.content && note.content.trim());
+  previewMode = !!(editingNote.content && editingNote.content.trim());
   renderEditor();
   recordCurrentNoteView(editingNote);
+  return true;
+}
+
+function noteNavigationStillCurrent(request, editor, session, snapshot) {
+  if (noteNavigationRequest !== request || noteEditorSession !== session || editingNote !== editor) return false;
+  return !editor || sameNoteEditorSnapshot(noteEditorSnapshot(), snapshot);
+}
+
+function noteEditorSnapshotFromModel(note) {
+  return {
+    title: String(note?.title || ''),
+    content: String(note?.content || ''),
+    is_pinned: !!note?.is_pinned,
+  };
+}
+
+function noteEditorSnapshot() {
+  return {
+    title: String(editingNote?.title || ''),
+    content: String(editingNote?.content || ''),
+    is_pinned: !!editingNote?.is_pinned,
+  };
+}
+
+function sameNoteEditorSnapshot(a, b) {
+  return !!a && !!b && a.title === b.title && a.content === b.content && a.is_pinned === b.is_pinned;
+}
+
+function isNoteDirty() {
+  if (!editingNote) return false;
+  const model = editingNoteBaseline?.snapshot?.model;
+  if (!model) {
+    const current = noteEditorSnapshot();
+    return !!(current.title || current.content || current.is_pinned);
+  }
+  return !sameNoteEditorSnapshot(noteEditorSnapshot(), {
+    title: String(model.title || ''),
+    content: String(model.content || ''),
+    is_pinned: !!model.is_pinned,
+  });
+}
+
+function noteDraftKey(baseline = editingNoteBaseline) {
+  return baseline?.uuid ? NOTE_EDIT_DRAFT_PREFIX + baseline.uuid : NOTE_NEW_DRAFT_KEY;
+}
+
+function noteRecoveryDraftPrefix(baseline) {
+  return baseline?.uuid ? NOTE_RECOVERY_DRAFT_PREFIX + baseline.uuid + '_' : '';
+}
+
+function isNoteRecoveryDraftKey(key) {
+  return !!key && key.startsWith(NOTE_RECOVERY_DRAFT_PREFIX);
+}
+
+function readNewNoteDraft() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(NOTE_NEW_DRAFT_KEY) || 'null');
+    return parsed?.snapshot ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearNewNoteDraft() {
+  try { localStorage.removeItem(NOTE_NEW_DRAFT_KEY); } catch {}
+}
+
+function readNoteDraftByKey(key) {
+  if (!key) return null;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+    if (!parsed?.snapshot) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function findNoteDraft(baseline) {
+  const workingKey = noteDraftKey(baseline);
+  const workingDraft = readNoteDraftByKey(workingKey);
+  if (workingDraft) return { key: workingKey, draft: workingDraft };
+  const recoveryPrefix = noteRecoveryDraftPrefix(baseline);
+  if (!recoveryPrefix) return null;
+  try {
+    const keys = Object.keys(localStorage)
+      .filter(key => key.startsWith(recoveryPrefix))
+      .sort()
+      .reverse();
+    for (const key of keys) {
+      const draft = readNoteDraftByKey(key);
+      if (draft) return { key, draft };
+    }
+  } catch {}
+  return null;
+}
+
+function archiveUnsafeNoteDraft(sourceKey, baseline) {
+  if (!sourceKey) return null;
+  if (isNoteRecoveryDraftKey(sourceKey)) return sourceKey;
+  const prefix = noteRecoveryDraftPrefix(baseline);
+  if (!prefix) return null;
+  try {
+    const raw = localStorage.getItem(sourceKey);
+    if (raw === null) return null;
+    const suffix = globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const recoveryKey = prefix + suffix;
+    localStorage.setItem(recoveryKey, raw);
+    if (localStorage.getItem(recoveryKey) !== raw) return null;
+    localStorage.removeItem(sourceKey);
+    return recoveryKey;
+  } catch {
+    return null;
+  }
+}
+
+function persistNoteDraft() {
+  const key = noteDraftKey();
+  if (!key) return;
+  try {
+    if (!isNoteDirty()) {
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      ...draftEnvelope(noteEditorSnapshot(), editingNoteBaseline),
+    }));
+  } catch {}
+}
+
+function clearNoteDraft(baseline = editingNoteBaseline) {
+  const key = noteDraftKey(baseline);
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch {}
+}
+
+function clearNoteDraftByKey(key) {
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch {}
+}
+
+async function chooseUnsafeNoteDraft(draft, currentSnapshot) {
+  const body = el('div');
+  body.style.cssText = 'display:flex;flex-direction:column;gap:8px;font-size:13px;line-height:1.45;color:var(--text)';
+  body.appendChild(el('p', {
+    text: 'This draft belongs to a different or unverifiable profile/record. It cannot be attached to the current note.',
+    style: 'margin:0',
+  }));
+  for (const [label, snapshot] of [['Current saved note', currentSnapshot], ['Local draft', draft.snapshot]]) {
+    body.appendChild(el('strong', { text: label }));
+    const comparison = el('pre');
+    comparison.style.cssText = 'margin:0;max-height:120px;overflow:auto;white-space:pre-wrap;word-break:break-word;background:var(--bg-secondary);padding:8px;border-radius:5px';
+    comparison.textContent = [snapshot.title || '(untitled)', snapshot.content || ''].filter(Boolean).join('\n');
+    body.appendChild(comparison);
+  }
+  try {
+    return await showModal({
+      title: 'Draft recovery required',
+      body,
+      cancelText: 'Open current',
+      confirmText: 'Recover as new copy',
+      onConfirm: () => 'recover',
+      extraActions: [{
+        text: 'Discard draft',
+        className: 'btn-danger',
+        onClick: () => 'discard',
+      }],
+    });
+  } catch {
+    return 'current';
+  }
+}
+
+async function confirmDiscardNoteChanges() {
+  const body = el('div');
+  body.style.cssText = 'display:flex;flex-direction:column;gap:8px;font-size:13px;line-height:1.45;color:var(--text)';
+  body.appendChild(el('p', {
+    text: 'This note has unsaved changes. Discard them and leave the editor?',
+    style: 'margin:0',
+  }));
+  body.appendChild(el('p', {
+    text: 'Choose Continue editing to keep the editor and its local draft open.',
+    style: 'margin:0;color:var(--text-muted)',
+  }));
+  try {
+    await showModal({
+      title: 'Discard unsaved note changes?',
+      body,
+      cancelText: 'Continue editing',
+      confirmText: 'Discard',
+      onConfirm: () => true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function closeNoteEditorWithGuard() {
+  if (!(await leaveCurrentNoteEditor())) return false;
+  renderNotesList();
+  return true;
+}
+
+async function leaveCurrentNoteEditor() {
+  if (!editingNote) return true;
+  const editor = editingNote;
+  const session = noteEditorSession;
+  if (isNoteDirty() && !(await confirmDiscardNoteChanges())) return false;
+  if (noteEditorSession !== session || editingNote !== editor) return false;
+  discardCurrentNoteEditorState();
+  noteEditorSession += 1;
+  noteNavigationRequest += 1;
+  return true;
+}
+
+function discardCurrentNoteEditorState() {
+  clearNoteDraft();
+  clearNoteDraftByKey(editingNoteSourceDraftKey);
+  editingNote = null;
+  editingNoteBaseline = null;
+  editingNoteSourceDraftKey = null;
+  noteConflictMessage = '';
+  previewMode = false;
 }
 
 function recordCurrentNoteView(note) {
@@ -1128,7 +1578,7 @@ function renderEditor() {
 
   // Back button
   const backBtn = el('button', { text: '\u2190 Back', class: 'btn-secondary', style: 'margin-bottom:12px' });
-  backBtn.addEventListener('click', () => { editingNote = null; previewMode = false; renderNotesList(); });
+  backBtn.addEventListener('click', closeNoteEditorWithGuard);
   right.appendChild(backBtn);
 
   // Title
@@ -1136,8 +1586,15 @@ function renderEditor() {
   titleInput.className = 'note-title-input';
   titleInput.placeholder = 'Note title';
   titleInput.value = editingNote.title;
-  titleInput.addEventListener('input', () => { editingNote.title = titleInput.value; });
+  titleInput.addEventListener('input', () => {
+    editingNote.title = titleInput.value;
+    persistNoteDraft();
+  });
   right.appendChild(titleInput);
+
+  const conflict = el('div', { class: 'note-editor-conflict', text: noteConflictMessage });
+  conflict.style.display = noteConflictMessage ? '' : 'none';
+  right.appendChild(conflict);
 
   // Toolbar
   const toolbar = el('div', { class: 'note-toolbar' });
@@ -1155,9 +1612,8 @@ function renderEditor() {
   const shareBtn = el('button', {
     text: '\uD83D\uDD17',
     class: 'note-icon-action',
-    title: editingNote.uuid ? 'Share public link' : 'Save note before sharing',
+    title: editingNote.uuid ? 'Share public link' : 'Create note and share public link',
   });
-  shareBtn.disabled = !editingNote.uuid;
   shareBtn.addEventListener('click', () => openShareLinkModal({
     itemType: 'note',
     itemUuid: editingNote.uuid,
@@ -1212,7 +1668,10 @@ function renderEditor() {
     textarea.className = 'note-content-input';
     textarea.placeholder = 'Write your note here... (Markdown supported)';
     textarea.value = editingNote.content;
-    textarea.addEventListener('input', () => { editingNote.content = textarea.value; });
+    textarea.addEventListener('input', () => {
+      editingNote.content = textarea.value;
+      persistNoteDraft();
+    });
     right.appendChild(textarea);
     attachToolbar(textarea, { enableImageUpload: true });
   }
@@ -1224,7 +1683,7 @@ function renderEditor() {
   actions.appendChild(saveBtn);
 
   const cancelBtn = el('button', { text: 'Cancel', class: 'btn-secondary' });
-  cancelBtn.addEventListener('click', () => { editingNote = null; previewMode = false; renderNotesList(); });
+  cancelBtn.addEventListener('click', closeNoteEditorWithGuard);
   actions.appendChild(cancelBtn);
 
   if (editingNote.id) {
@@ -1235,39 +1694,104 @@ function renderEditor() {
   right.appendChild(actions);
 }
 
-async function onSaveNote() {
-  const wasExisting = Boolean(editingNote?.id);
-  let savedNoteUuid = null;
-  try {
-    if (wasExisting) {
-      await call('update_note', {
-        id: editingNote.id,
-        title: editingNote.title,
-        content: editingNote.content,
-        isPinned: editingNote.is_pinned,
-      });
-      savedNoteUuid = editingNote.uuid;
-    } else {
-      await call('create_note', {
-        folderId: selectedFolderId,
-        title: editingNote.title,
-        content: editingNote.content,
-      });
-    }
-  } catch (e) {
-    showToast('Failed to save note: ' + e, 'error');
-    return;
-  }
+function showNoteConflict(message) {
+  noteConflictMessage = String(message || '');
+  const conflict = root?.querySelector('.note-editor-conflict');
+  if (!conflict) return;
+  conflict.textContent = noteConflictMessage;
+  conflict.style.display = noteConflictMessage ? '' : 'none';
+}
 
-  editingNote = null;
-  previewMode = false;
-  await loadNotes();
+async function onSaveNote() {
+  const promise = noteSavePromise || startNoteSave({ closeIfUnchanged: true, syncShare: true });
+  try {
+    return await promise;
+  } catch (err) {
+    showToast('Failed to save note: ' + errorMessage(err), 'error');
+    return null;
+  }
+}
+
+function startNoteSave(options) {
+  const promise = saveCurrentNote(options);
+  noteSavePromise = promise;
+  const clear = () => {
+    if (noteSavePromise === promise) noteSavePromise = null;
+  };
+  promise.then(clear, clear);
+  return promise;
+}
+
+async function saveCurrentNote({ closeIfUnchanged, syncShare }) {
+  if (!editingNote) throw new Error('No note is being edited');
+  const editorAtRequest = editingNote;
+  const sessionAtRequest = noteEditorSession;
+  const originalBaseline = editingNoteBaseline;
+  const sourceDraftKey = editingNoteSourceDraftKey;
+  const sent = noteEditorSnapshot();
+  const noteId = editorAtRequest.id;
+  const folderId = editorAtRequest.folder_id ?? selectedFolderId;
+  const wasExisting = Boolean(noteId);
+  let result;
+  if (wasExisting) {
+    result = await call('update_note', {
+      id: noteId,
+      title: sent.title,
+      content: sent.content,
+      isPinned: sent.is_pinned,
+      expectedRevision: expectedRevision(originalBaseline),
+    });
+  } else {
+    result = await call('create_note', {
+      folderId,
+      title: sent.title,
+      content: sent.content,
+    });
+  }
+  const snapshot = committedSnapshot(result, 'note', wasExisting ? noteId : null);
+  const committed = snapshot.model;
+  const stillCurrent = noteEditorSession === sessionAtRequest && editorAtRequest === editingNote;
+  const laterDraft = stillCurrent ? noteEditorSnapshot() : null;
+  const changedDuringSave = !sameNoteEditorSnapshot(laterDraft, sent);
+  if (!stillCurrent) {
+    if (selectedFolderId === committed.folder_id) {
+      notes = notes.map(note => Number(note.id) === Number(committed.id) ? committed : note);
+      if (!notes.some(note => Number(note.id) === Number(committed.id))) notes = [committed, ...notes];
+    }
+    await loadPinnedNotes();
+    showToast(wasExisting ? 'Note updated' : 'Note created', 'success');
+    if (syncShare && wasExisting) syncSharedNoteAfterSave(committed.uuid);
+    return { itemUuid: committed.uuid, title: committed.title || 'Shared note' };
+  }
+  editingNoteBaseline = baselineFromSnapshot(snapshot);
+  editingNoteSourceDraftKey = null;
+  editingNote = changedDuringSave
+    ? { ...committed, ...laterDraft }
+    : { ...committed, ...(!wasExisting ? { is_pinned: sent.is_pinned } : {}) };
+  noteConflictMessage = '';
+  notes = notes.map(note => Number(note.id) === Number(committed.id) ? committed : note);
+  if (!notes.some(note => Number(note.id) === Number(committed.id))) notes = [committed, ...notes];
+  if (closeIfUnchanged && !changedDuringSave) {
+    clearNoteDraft(wasExisting ? editingNoteBaseline : originalBaseline);
+    if (sourceDraftKey) clearNoteDraftByKey(sourceDraftKey);
+    editingNote = null;
+    editingNoteBaseline = null;
+    editingNoteSourceDraftKey = null;
+    previewMode = false;
+    noteEditorSession += 1;
+    await loadNotes();
+  } else {
+    if (!wasExisting) clearNewNoteDraft();
+    if (sourceDraftKey && sourceDraftKey !== noteDraftKey(editingNoteBaseline)) {
+      clearNoteDraftByKey(sourceDraftKey);
+    }
+    persistNoteDraft();
+    renderEditor();
+  }
   await loadPinnedNotes();
   showToast(wasExisting ? 'Note updated' : 'Note created', 'success');
-
-  if (wasExisting && savedNoteUuid) {
-    syncSharedNoteAfterSave(savedNoteUuid);
-  }
+  if (syncShare && wasExisting) syncSharedNoteAfterSave(committed.uuid);
+  return { itemUuid: committed.uuid, title: committed.title || 'Shared note' };
 }
 
 async function syncSharedNoteAfterSave(itemUuid) {
@@ -1280,9 +1804,13 @@ async function syncSharedNoteAfterSave(itemUuid) {
   if (!link) return;
 
   try {
-    await doSync();
+    await doSync({itemType:'note',itemUuid});
     showToast('Public link synced', 'success');
-  } catch {
+  } catch (err) {
+    if (String(err).includes('Sync paused for this record')) {
+      showToast('Note saved locally. Sync is paused for this note; its public link is unchanged.');
+      return;
+    }
     showToast('Note saved locally. The public link will update after the next successful sync.');
   }
 }
@@ -1295,41 +1823,36 @@ async function saveEditingNoteForShare() {
   if (titleInput) editingNote.title = titleInput.value;
   if (textarea) editingNote.content = textarea.value;
 
-  if (editingNote.id) {
-    await call('update_note', {
-      id: editingNote.id,
-      title: editingNote.title,
-      content: editingNote.content || '',
-      isPinned: editingNote.is_pinned,
-    });
-    notes = notes.map(n => n.id === editingNote.id ? { ...n, ...editingNote } : n);
-    return { itemUuid: editingNote.uuid, title: editingNote.title || 'Shared note' };
-  }
-
-  const created = await call('create_note', {
-    folderId: selectedFolderId,
-    title: editingNote.title || '',
-    content: editingNote.content || '',
-  });
-  editingNote = { ...created };
-  notes = [created, ...notes.filter(n => n.id !== created.id)];
-  await loadPinnedNotes();
-  return { itemUuid: created.uuid, title: created.title || 'Shared note' };
+  if (noteSavePromise) return noteSavePromise;
+  return startNoteSave({ closeIfUnchanged: false, syncShare: false });
 }
 
 async function onDeleteNote() {
+  if (!editingNote?.id || !editingNoteBaseline) return;
+  const editorAtRequest = editingNote;
+  const sessionAtRequest = noteEditorSession;
+  const noteId = editorAtRequest.id;
+  const baselineAtRequest = editingNoteBaseline;
   try {
+    const body = el('p', { text: `Delete "${editorAtRequest.title || '(untitled)'}"?` });
     await showModal({
       title: 'Delete Note',
-      body: `Delete "${editingNote.title || '(untitled)'}"?`,
+      body,
       onConfirm: async () => {
-        await call('delete_note', { id: editingNote.id });
+        await call('delete_note', { id: noteId, expectedRevision: expectedRevision(baselineAtRequest) });
         showToast('Note deleted', 'success');
       },
     });
-    editingNote = null;
-    previewMode = false;
-    await loadNotes();
+    notes = notes.filter(note => Number(note.id) !== Number(noteId));
+    if (noteEditorSession === sessionAtRequest && editingNote === editorAtRequest) {
+      editingNote = null;
+      editingNoteBaseline = null;
+      editingNoteSourceDraftKey = null;
+      noteConflictMessage = '';
+      previewMode = false;
+      noteEditorSession += 1;
+      await loadNotes();
+    }
     await loadPinnedNotes();
   } catch (_) { /* cancelled */ }
 }
@@ -1762,6 +2285,15 @@ function notesCSS() {
 
 .note-title-input:focus {
   border-bottom-color: var(--accent);
+}
+
+.note-editor-conflict {
+  margin: 8px 0;
+  padding: 7px 9px;
+  border: 1px solid var(--warning, #b8860b);
+  border-radius: 5px;
+  color: var(--warning, #b8860b);
+  font-size: 12px;
 }
 
 .note-content-input {

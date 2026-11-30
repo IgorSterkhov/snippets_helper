@@ -4,6 +4,20 @@ import { installWrappedChipDnd } from '../../components/wrapped-chip-dnd.js';
 import { el } from './index.js';
 import { renderExpandedEditor } from './editor.js';
 import { CARD_BG_PALETTE } from './tasks-css.js';
+import { errorMessage } from '../../content-revisions.js';
+import {
+  checkboxRemovalKeys,
+  loadTaskAggregate,
+  markCheckboxField,
+  markTaskIssue,
+  mutateTaskAggregate,
+  taskCheckboxes,
+  taskEditingBlocked,
+  taskEntry,
+  taskIssue,
+  taskLinks,
+  taskModel,
+} from './task-editing.js';
 
 // In-memory cache of checkbox lists per task, to avoid round-trip on every
 // render. Populated lazily as cards render.
@@ -82,6 +96,7 @@ export function invalidateAllCheckboxCache() {
  *   })
  */
 export function renderCard(task, ctx) {
+  task = taskModel(task.id, task);
   const card = el('div', { class: 'task-card' });
   card.dataset.taskId = String(task.id);
   if (ctx.expanded) card.classList.add('expanded');
@@ -89,8 +104,17 @@ export function renderCard(task, ctx) {
 
   card.appendChild(buildHead(task, ctx));
 
+  if (taskIssue(task.id)) {
+    card.appendChild(el('div', { class: 'task-editor-conflict', text: taskIssue(task.id) }));
+  }
+
   if (ctx.expanded) {
     renderExpandedEditor(card, task, ctx);
+  } else if (taskEditingBlocked(task.id)) {
+    card.appendChild(el('div', {
+      class: 'task-card-body',
+      text: 'Open this task to recover or discard its protected local draft before editing.',
+    }));
   } else {
     card.appendChild(buildCollapsedBody(task, ctx));
   }
@@ -352,10 +376,12 @@ function appendCollapsedLinkShelf(body, task, ctx, links) {
       sourceClass: 'task-link-chip-source',
       onReorder: async (ids) => {
         try {
-          await call('reorder_task_links', { taskId: task.id, ids });
+          await mutateTaskAggregate(task.id, 'reorder_task_links', () => ({ taskId: task.id, ids }));
           taskLinkCache.delete(task.id);
+          return true;
         } catch (e) {
-          showToast('Link reorder failed: ' + e, 'error');
+          showToast('Link reorder failed: ' + errorMessage(e), 'error');
+          return false;
         }
       },
     });
@@ -488,11 +514,11 @@ export function renderCheckboxes(target, task, items, ctx, opts = {}) {
   add.addEventListener('click', async (e) => {
     e.stopPropagation();
     try {
-      await call('create_task_checkbox', { taskId: task.id, parentId: null, text: '' });
+      await mutateTaskAggregate(task.id, 'create_task_checkbox', () => ({ taskId: task.id, parentId: null, text: '' }));
       invalidateCheckboxCache(task.id);
-      ctx.onTaskReload && ctx.onTaskReload();
+      await (ctx.onTaskReload && ctx.onTaskReload());
     } catch (err) {
-      showToast('Add failed: ' + err, 'error');
+      showToast('Add failed: ' + errorMessage(err), 'error');
     }
   });
   target.appendChild(add);
@@ -533,8 +559,12 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
   cb.type = 'checkbox';
   cb.checked = !!node.is_checked;
   cb.addEventListener('change', async () => {
+    markCheckboxField(task.id, node.id, 'is_checked', cb.checked);
     try {
-      await call('update_task_checkbox', { id: node.id, text: node.text, isChecked: cb.checked });
+      await mutateTaskAggregate(task.id, 'update_task_checkbox', (_entry, working) => {
+        const current = working.checkboxes.find(item => Number(item.id) === Number(node.id));
+        return { id: node.id, text: current?.text || '', isChecked: !!current?.is_checked };
+      }, [`checkbox.${node.id}.is_checked`]);
       invalidateCheckboxCache(task.id);
       // visual flip without full reload
       textEl.classList.toggle('checked', cb.checked);
@@ -554,8 +584,7 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
         clearCheckTimestamp(node.id);
       }
     } catch (err) {
-      showToast('Update failed: ' + err, 'error');
-      cb.checked = !cb.checked;
+      showToast('Update failed: ' + errorMessage(err), 'error');
     }
   });
   row.appendChild(cb);
@@ -575,16 +604,25 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
     const readText = () => textEl.textContent.replace(/\r/g, '');
     const commit = async () => {
       const newText = readText();
-      if (newText === committedText) return;
-      committedText = newText;
+      if (newText === committedText) return true;
+      markCheckboxField(task.id, node.id, 'text', newText);
       try {
-        await call('update_task_checkbox', { id: node.id, text: newText, isChecked: cb.checked });
+        await mutateTaskAggregate(task.id, 'update_task_checkbox', (_entry, working) => {
+          const current = working.checkboxes.find(item => Number(item.id) === Number(node.id));
+          return { id: node.id, text: current?.text || '', isChecked: !!current?.is_checked };
+        }, [`checkbox.${node.id}.text`]);
         invalidateCheckboxCache(task.id);
         node.text = newText;
+        committedText = newText;
+        return true;
       } catch (err) {
-        showToast('Save failed: ' + err, 'error');
+        showToast('Save failed: ' + errorMessage(err), 'error');
+        return false;
       }
     };
+    textEl.addEventListener('input', () => {
+      markCheckboxField(task.id, node.id, 'text', readText());
+    });
     textEl.addEventListener('blur', commit);
 
     // Ctrl+Click on text = recursive collapse/expand all descendants
@@ -612,7 +650,7 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
         }
       } else if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        await commit();
+        if (!(await commit())) return;
         try {
           const created = await createCheckboxSiblingAfter(task, node);
           ctx.onTaskReload && ctx.onTaskReload();
@@ -623,13 +661,13 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
         }
       } else if (e.key === 'Tab' && !e.shiftKey) {
         e.preventDefault();
-        await commit();
+        if (!(await commit())) return;
         const savedId = node.id;
         await nestUnderPrev(task, node, ctx);
         focusAfterReload(`[data-cb-id="${savedId}"] .tcb-text[contenteditable="true"]`);
       } else if (e.key === 'Tab' && e.shiftKey) {
         e.preventDefault();
-        await commit();
+        if (!(await commit())) return;
         const savedId = node.id;
         await outdent(task, node, ctx);
         focusAfterReload(`[data-cb-id="${savedId}"] .tcb-text[contenteditable="true"]`);
@@ -651,9 +689,14 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
           }
         }
         try {
-          await call('delete_task_checkbox', { id: node.id });
+          await mutateTaskAggregate(
+            task.id,
+            'delete_task_checkbox',
+            () => ({ id: node.id }),
+            checkboxRemovalKeys(task.id, node.id),
+          );
           invalidateCheckboxCache(task.id);
-          ctx.onTaskReload && ctx.onTaskReload();
+          await (ctx.onTaskReload && ctx.onTaskReload());
           // Restore focus after async DOM rebuild
           if (fallbackId != null) {
             focusAfterReload(
@@ -662,7 +705,7 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
             );
           }
         } catch (err) {
-          showToast('Delete failed: ' + err, 'error');
+          showToast('Delete failed: ' + errorMessage(err), 'error');
         }
       }
     });
@@ -681,11 +724,16 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
     del.textContent = '✕';
     del.addEventListener('click', async () => {
       try {
-        await call('delete_task_checkbox', { id: node.id });
+        await mutateTaskAggregate(
+          task.id,
+          'delete_task_checkbox',
+          () => ({ id: node.id }),
+          checkboxRemovalKeys(task.id, node.id),
+        );
         invalidateCheckboxCache(task.id);
-        ctx.onTaskReload && ctx.onTaskReload();
+        await (ctx.onTaskReload && ctx.onTaskReload());
       } catch (err) {
-        showToast('Delete failed: ' + err, 'error');
+        showToast('Delete failed: ' + errorMessage(err), 'error');
       }
     });
     row.appendChild(del);
@@ -696,13 +744,11 @@ function buildCheckboxRow(node, task, ctx, depth, { editable }) {
 
 async function createCheckboxSiblingAfter(task, node) {
   const parentId = node.parent_id ?? null;
-  const created = await call('create_task_checkbox', {
-    taskId: task.id,
-    parentId,
-    text: '',
-  });
+  const { result: created } = await mutateTaskAggregate(task.id, 'create_task_checkbox', () => ({
+    taskId: task.id, parentId, text: '',
+  }));
 
-  let items = await loadCheckboxes(task.id, true);
+  let items = taskCheckboxes(task.id);
   const createdId = Number(created.id);
   const currentId = Number(node.id);
   if (!items.some(x => Number(x.id) === createdId)) {
@@ -730,14 +776,17 @@ async function createCheckboxSiblingAfter(task, node) {
       id: createdId,
       parent_id: parentId,
     });
-    await call('reorder_task_checkboxes', {
-      taskId: task.id,
-      entries: ordered.map((item, index) => ({
-        id: Number(item.id),
-        parent_id: parentId,
-        sort_order: index,
-      })),
-    });
+    try {
+      await mutateTaskAggregate(task.id, 'reorder_task_checkboxes', () => ({
+        taskId: task.id,
+        entries: ordered.map((item, index) => ({
+          id: Number(item.id), parent_id: parentId, sort_order: index,
+        })),
+      }));
+    } catch (error) {
+      markTaskIssue(task.id, 'The item was created, but positioning it failed: ' + errorMessage(error));
+      throw error;
+    }
   }
 
   invalidateCheckboxCache(task.id);
@@ -746,7 +795,7 @@ async function createCheckboxSiblingAfter(task, node) {
 
 async function nestUnderPrev(task, node, ctx) {
   // Find previous sibling (same parent).
-  const items = await loadCheckboxes(task.id, true);
+  const items = taskCheckboxes(task.id);
   const siblings = items
     .filter(x => x.parent_id === node.parent_id)
     .sort((a, b) => a.sort_order - b.sort_order);
@@ -760,24 +809,24 @@ async function nestUnderPrev(task, node, ctx) {
     return;
   }
   try {
-    await call('reorder_task_checkboxes', {
+    await mutateTaskAggregate(task.id, 'reorder_task_checkboxes', () => ({
       taskId: task.id,
       entries: [{ id: node.id, parent_id: prev.id, sort_order: 9999 }],
-    });
+    }));
     if (isCollapsed(prev.id)) {
       collapsedNodes.delete(prev.id);
       await persistCollapseState();
     }
     invalidateCheckboxCache(task.id);
-    ctx.onTaskReload && ctx.onTaskReload();
+    await (ctx.onTaskReload && ctx.onTaskReload());
   } catch (err) {
-    showToast('Nest failed: ' + err, 'error');
+    showToast('Nest failed: ' + errorMessage(err), 'error');
   }
 }
 
 async function outdent(task, node, ctx) {
   if (node.parent_id == null) return; // already root
-  const items = await loadCheckboxes(task.id, true);
+  const items = taskCheckboxes(task.id);
   const parent = items.find(x => x.id === node.parent_id);
   const newParent = parent ? parent.parent_id : null;
 
@@ -803,11 +852,11 @@ async function outdent(task, node, ctx) {
   }
 
   try {
-    await call('reorder_task_checkboxes', { taskId: task.id, entries });
+    await mutateTaskAggregate(task.id, 'reorder_task_checkboxes', () => ({ taskId: task.id, entries }));
     invalidateCheckboxCache(task.id);
-    ctx.onTaskReload && ctx.onTaskReload();
+    await (ctx.onTaskReload && ctx.onTaskReload());
   } catch (err) {
-    showToast('Outdent failed: ' + err, 'error');
+    showToast('Outdent failed: ' + errorMessage(err), 'error');
   }
 }
 
@@ -827,19 +876,25 @@ async function chainDepth(id, items) {
 // ── Checkbox data loader ─────────────────────────────────────
 
 async function loadCheckboxes(taskId, force = false) {
+  const existing = taskEntry(taskId);
+  if (existing) return taskCheckboxes(taskId);
   if (!force && checkboxCache.has(taskId)) {
     return checkboxCache.get(taskId);
   }
-  const items = await call('list_task_checkboxes', { taskId });
+  await loadTaskAggregate({ id: taskId }, { force: true });
+  const items = taskCheckboxes(taskId);
   checkboxCache.set(taskId, items);
   return items;
 }
 
 export async function loadTaskLinks(taskId, force = false) {
+  const existing = taskEntry(taskId);
+  if (existing) return taskLinks(taskId);
   if (!force && taskLinkCache.has(taskId)) {
     return taskLinkCache.get(taskId);
   }
-  const links = await call('list_task_links', { taskId });
+  await loadTaskAggregate({ id: taskId }, { force: true });
+  const links = taskLinks(taskId);
   taskLinkCache.set(taskId, links);
   return links;
 }

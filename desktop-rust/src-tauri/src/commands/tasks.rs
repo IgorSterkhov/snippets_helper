@@ -1,4 +1,5 @@
 use tauri::State;
+use crate::agent::{AgentError, RecordKind, ui};
 
 use crate::db::{
     models::{Task, TaskCategory, TaskCheckbox, TaskLink, TaskStatus},
@@ -37,8 +38,8 @@ pub fn update_task_category(
 
 #[tauri::command]
 pub fn delete_task_category(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_task_category(&conn, id).map_err(|e| e.to_string())
+    let mut conn = state.lock_recover();
+    ui::write(&mut conn,&[],|tx|queries::delete_task_category(tx,id)).map(|_|()).map_err(|e|e.message)
 }
 
 #[tauri::command]
@@ -78,8 +79,8 @@ pub fn update_task_status(
 
 #[tauri::command]
 pub fn delete_task_status(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_task_status(&conn, id).map_err(|e| e.to_string())
+    let mut conn = state.lock_recover();
+    ui::write(&mut conn,&[],|tx|queries::delete_task_status(tx,id)).map(|_|()).map_err(|e|e.message)
 }
 
 #[tauri::command]
@@ -114,9 +115,9 @@ pub fn create_task(
     title: String,
     category_id: Option<i64>,
     status_id: Option<i64>,
-) -> Result<Task, String> {
-    let conn = state.lock_recover();
-    queries::create_task(&conn, &title, category_id, status_id).map_err(|e| e.to_string())
+) -> Result<ui::Created<Task>, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::create(&mut conn,RecordKind::Task,|tx|queries::create_task(tx,&title,category_id,status_id),|model|model.id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -131,10 +132,11 @@ pub fn update_task(
     bg_color: Option<String>,
     tracker_url: Option<String>,
     notes_md: String,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::update_task(
-        &conn,
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Task,id,expected_revision,|tx|queries::update_task(
+        tx,
         id,
         &title,
         category_id,
@@ -143,20 +145,19 @@ pub fn update_task(
         bg_color.as_deref(),
         tracker_url.as_deref(),
         &notes_md,
-    )
-    .map_err(|e| e.to_string())
+    ))
 }
 
 #[tauri::command]
-pub fn reorder_tasks(state: State<DbState>, ids: Vec<i64>) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::reorder_tasks(&conn, &ids).map_err(|e| e.to_string())
+pub fn reorder_tasks(state: State<DbState>, ids: Vec<i64>, expected_revisions:Option<Vec<ui::ExpectedRevision>>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::reordered(&mut conn,RecordKind::Task,&ids,expected_revisions,|tx|queries::reorder_tasks(tx,&ids))
 }
 
 #[tauri::command]
-pub fn delete_task(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_task(&conn, id).map_err(|e| e.to_string())
+pub fn delete_task(state: State<DbState>, id: i64, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Task,id,expected_revision,|tx|queries::delete_task(tx,id))
 }
 
 // ── Checkboxes ───────────────────────────────────────────────
@@ -173,9 +174,11 @@ pub fn create_task_checkbox(
     task_id: i64,
     parent_id: Option<i64>,
     text: String,
-) -> Result<TaskCheckbox, String> {
-    let conn = state.lock_recover();
-    queries::create_task_checkbox(&conn, task_id, parent_id, &text).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Created<TaskCheckbox>, AgentError> {
+    let mut conn = state.lock_recover();
+    let (model,snapshots)=ui::write(&mut conn,&[ui::Guard{kind:RecordKind::Task,id:task_id,expected_revision}],|tx|queries::create_task_checkbox(tx,task_id,parent_id,&text))?;
+    Ok(ui::Created{model,snapshots})
 }
 
 #[tauri::command]
@@ -184,9 +187,11 @@ pub fn update_task_checkbox(
     id: i64,
     text: String,
     is_checked: bool,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::update_task_checkbox(&conn, id, &text, is_checked).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    let (_,snapshots)=ui::child_write(&mut conn,RecordKind::Checkbox,id,expected_revision,|tx|queries::update_task_checkbox(tx,id,&text,is_checked))?;
+    Ok(ui::Commit{snapshots})
 }
 
 #[tauri::command]
@@ -194,15 +199,17 @@ pub fn reorder_task_checkboxes(
     state: State<DbState>,
     task_id: i64,
     entries: Vec<CheckboxReorderEntry>,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::reorder_task_checkboxes(&conn, task_id, &entries).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Task,task_id,expected_revision,|tx|queries::reorder_task_checkboxes(tx,task_id,&entries))
 }
 
 #[tauri::command]
-pub fn delete_task_checkbox(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_task_checkbox(&conn, id).map_err(|e| e.to_string())
+pub fn delete_task_checkbox(state: State<DbState>, id: i64, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    let (_,snapshots)=ui::child_write(&mut conn,RecordKind::Checkbox,id,expected_revision,|tx|queries::delete_task_checkbox(tx,id))?;
+    Ok(ui::Commit{snapshots})
 }
 
 // ── Links ────────────────────────────────────────────────────
@@ -219,9 +226,11 @@ pub fn create_task_link(
     task_id: i64,
     url: String,
     label: Option<String>,
-) -> Result<TaskLink, String> {
-    let conn = state.lock_recover();
-    queries::create_task_link(&conn, task_id, &url, label.as_deref()).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Created<TaskLink>, AgentError> {
+    let mut conn = state.lock_recover();
+    let (model,snapshots)=ui::write(&mut conn,&[ui::Guard{kind:RecordKind::Task,id:task_id,expected_revision}],|tx|queries::create_task_link(tx,task_id,&url,label.as_deref()))?;
+    Ok(ui::Created{model,snapshots})
 }
 
 #[tauri::command]
@@ -230,9 +239,11 @@ pub fn update_task_link(
     id: i64,
     url: String,
     label: Option<String>,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::update_task_link(&conn, id, &url, label.as_deref()).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    let (_,snapshots)=ui::child_write(&mut conn,RecordKind::TaskLink,id,expected_revision,|tx|queries::update_task_link(tx,id,&url,label.as_deref()))?;
+    Ok(ui::Commit{snapshots})
 }
 
 #[tauri::command]
@@ -240,13 +251,15 @@ pub fn reorder_task_links(
     state: State<DbState>,
     task_id: i64,
     ids: Vec<i64>,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::reorder_task_links(&conn, task_id, &ids).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Task,task_id,expected_revision,|tx|queries::reorder_task_links(tx,task_id,&ids))
 }
 
 #[tauri::command]
-pub fn delete_task_link(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_task_link(&conn, id).map_err(|e| e.to_string())
+pub fn delete_task_link(state: State<DbState>, id: i64, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    let (_,snapshots)=ui::child_write(&mut conn,RecordKind::TaskLink,id,expected_revision,|tx|queries::delete_task_link(tx,id))?;
+    Ok(ui::Commit{snapshots})
 }

@@ -7,9 +7,21 @@ import { attachToolbar } from '../components/md-toolbar.js';
 import { enhanceMarkdownFigures } from '../components/markdown-figures.js';
 import { installWrappedChipDnd } from '../components/wrapped-chip-dnd.js';
 import { openShareLinkModal } from '../components/share-link-modal.js';
+import {
+  baselineFromDraft,
+  baselineFromSnapshot,
+  committedSnapshot,
+  draftEnvelope,
+  draftMatchesIdentity,
+  errorMessage,
+  expectedRevision,
+  expectedRevisions,
+  readContentSnapshot,
+} from '../content-revisions.js';
 
 let shortcuts = [];
 let allShortcuts = [];
+let pinnedSnippetBaselines = new Map();
 let selectedIndex = -1;
 let listEl = null;
 let detailEl = null;
@@ -53,6 +65,7 @@ const SNIPPETS_SHOW_PINNED_SETTING_KEY = 'snippets_show_pinned_panel';
 const SNIPPET_HISTORY_BRANCH_LIMIT = 10;
 const SNIPPET_NEW_DRAFT_KEY = 'snippet_editor_draft_new_v1';
 const SNIPPET_EDIT_DRAFT_PREFIX = 'snippet_editor_draft_edit_v1_';
+const SNIPPET_RECOVERY_DRAFT_PREFIX = 'snippet_editor_draft_recovery_v1_';
 let keyCloudAlgorithm = readKeyCloudAlgorithm();
 let keyCloudCache = null;
 let keyCloudBuildPromise = null;
@@ -61,8 +74,11 @@ let keyCloudBuildSeq = 0;
 let keyCloudProgress = { status: 'idle', percent: 0, message: '' };
 const keyCloudProgressListeners = new Set();
 let aiSnippetListenerInstalled = false;
+let snippetContentListenerInstalled = false;
+let activeSnippetEditor = null;
 
 export async function init(container) {
+  activeSnippetEditor = null;
   container.innerHTML = '';
   container.style.cssText = 'display:flex;flex-direction:column;flex:1;height:100%;overflow:hidden;padding:0';
 
@@ -165,6 +181,7 @@ export async function init(container) {
   // Keyboard navigation
   document.addEventListener('keydown', onKeydown);
   installAiSnippetListener();
+  installSnippetContentListener();
 
   loadShortcuts();
 }
@@ -199,7 +216,21 @@ async function loadShortcuts() {
       tags = sortSnippetTags(await call('list_snippet_tags'));
     } catch { tags = []; }
 
-    allShortcuts = await call('list_shortcuts');
+    const listedShortcuts = await call('list_shortcuts');
+    const pinnedSnapshots = await Promise.all(
+      listedShortcuts
+        .filter(shortcut => shortcut?.is_pinned)
+        .map(shortcut => readContentSnapshot('snippet', shortcut))
+    );
+    const canonicalPinned = new Map(
+      pinnedSnapshots.map(snapshot => [Number(snapshot.model.id), snapshot.model])
+    );
+    pinnedSnippetBaselines = new Map(
+      pinnedSnapshots.map(snapshot => [Number(snapshot.model.id), baselineFromSnapshot(snapshot)])
+    );
+    allShortcuts = listedShortcuts.map(shortcut => (
+      canonicalPinned.get(Number(shortcut.id)) || shortcut
+    ));
     renderSnippetTopPanel();
     refreshKeyCloudCacheInBackground();
 
@@ -245,6 +276,40 @@ function installAiSnippetListener() {
       showToast('Failed to restore snippet view: ' + err, 'error');
     }
   });
+}
+
+function installSnippetContentListener() {
+  if (snippetContentListenerInstalled) return;
+  snippetContentListenerInstalled = true;
+  const refresh = async () => {
+    const editor = activeSnippetEditor;
+    if (editor?.isDirty?.()) {
+      editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
+      return;
+    }
+    if (editor) {
+      let snapshot;
+      try {
+        snapshot = await readContentSnapshot('snippet', editor.identity);
+      } catch (err) {
+        if (activeSnippetEditor === editor) {
+          editor.showConflict('Failed to refresh this snippet: ' + errorMessage(err));
+        }
+        return;
+      }
+      if (activeSnippetEditor !== editor) return;
+      if (editor.isDirty()) {
+        editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
+        return;
+      }
+      await editor.refreshFromSnapshot(snapshot);
+      return;
+    }
+    await loadShortcuts();
+  };
+  window.addEventListener('snippets:sync-complete', refresh);
+  window.addEventListener('agent:content-changed', refresh);
+  window.addEventListener('resolution:shortcuts', refresh);
 }
 
 async function ensureShortcutsForAi() {
@@ -768,10 +833,24 @@ function hasText(value) {
   return !!(value && String(value).trim());
 }
 
-function getSnippetDraftKey(shortcut) {
-  return shortcut?.id != null
-    ? SNIPPET_EDIT_DRAFT_PREFIX + String(shortcut.id)
+function getSnippetDraftKey(shortcut, baseline = null) {
+  const uuid = baseline?.uuid || shortcut?.uuid;
+  return uuid
+    ? SNIPPET_EDIT_DRAFT_PREFIX + String(uuid)
     : SNIPPET_NEW_DRAFT_KEY;
+}
+
+function getLegacySnippetDraftKey(shortcut) {
+  return shortcut?.id != null ? SNIPPET_EDIT_DRAFT_PREFIX + String(shortcut.id) : null;
+}
+
+function getSnippetRecoveryDraftPrefix(shortcut, baseline = null) {
+  const uuid = baseline?.uuid || shortcut?.uuid;
+  return uuid ? SNIPPET_RECOVERY_DRAFT_PREFIX + String(uuid) + '_' : '';
+}
+
+function isSnippetRecoveryDraftKey(key) {
+  return !!key && key.startsWith(SNIPPET_RECOVERY_DRAFT_PREFIX);
 }
 
 function normalizeEditorLinks(links) {
@@ -829,13 +908,15 @@ function readSnippetDraft(key) {
     return {
       snapshot,
       updatedAt: parsed?.updatedAt || parsed?.timestamp || '',
+      baseline: parsed?.baseline || null,
+      originalSnapshot: parsed?.originalSnapshot || null,
     };
   } catch {
     return null;
   }
 }
 
-function writeSnippetDraft(key, snapshot, initialSnapshot) {
+function writeSnippetDraft(key, snapshot, initialSnapshot, baseline = null) {
   const normalized = normalizeEditorSnapshot(snapshot);
   try {
     if (!snippetSnapshotHasContent(normalized) || snippetSnapshotsEqual(normalized, initialSnapshot)) {
@@ -844,7 +925,7 @@ function writeSnippetDraft(key, snapshot, initialSnapshot) {
     }
     localStorage.setItem(key, JSON.stringify({
       updatedAt: new Date().toISOString(),
-      snapshot: normalized,
+      ...draftEnvelope(normalized, baseline),
     }));
   } catch {
     // Best-effort local protection only. Save must not be blocked by storage.
@@ -852,7 +933,49 @@ function writeSnippetDraft(key, snapshot, initialSnapshot) {
 }
 
 function clearSnippetDraft(key) {
+  if (!key) return;
   try { localStorage.removeItem(key); } catch {}
+}
+
+function findSnippetDraft(shortcut, baseline) {
+  const workingKey = getSnippetDraftKey(shortcut, baseline);
+  const workingDraft = readSnippetDraft(workingKey);
+  if (workingDraft) return { key: workingKey, draft: workingDraft };
+  const legacyKey = getLegacySnippetDraftKey(shortcut);
+  const legacyDraft = legacyKey && legacyKey !== workingKey ? readSnippetDraft(legacyKey) : null;
+  if (legacyDraft) return { key: legacyKey, draft: legacyDraft };
+  const recoveryPrefix = getSnippetRecoveryDraftPrefix(shortcut, baseline);
+  if (!recoveryPrefix) return null;
+  try {
+    const keys = Object.keys(localStorage)
+      .filter(key => key.startsWith(recoveryPrefix))
+      .sort()
+      .reverse();
+    for (const key of keys) {
+      const draft = readSnippetDraft(key);
+      if (draft) return { key, draft };
+    }
+  } catch {}
+  return null;
+}
+
+function archiveUnsafeSnippetDraft(sourceKey, shortcut, baseline) {
+  if (!sourceKey) return null;
+  if (isSnippetRecoveryDraftKey(sourceKey)) return sourceKey;
+  const prefix = getSnippetRecoveryDraftPrefix(shortcut, baseline);
+  if (!prefix) return null;
+  try {
+    const raw = localStorage.getItem(sourceKey);
+    if (raw === null) return null;
+    const suffix = globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const recoveryKey = prefix + suffix;
+    localStorage.setItem(recoveryKey, raw);
+    if (localStorage.getItem(recoveryKey) !== raw) return null;
+    localStorage.removeItem(sourceKey);
+    return recoveryKey;
+  } catch {
+    return null;
+  }
 }
 
 function formatSnippetDraftTime(updatedAt) {
@@ -887,7 +1010,7 @@ async function chooseSnippetDraft(draft, title) {
       title,
       body,
       cancelText: 'Start empty',
-      confirmText: 'Restore',
+      confirmText: title === 'Unsaved snippet draft' ? 'Restore new copy' : 'Restore',
       onConfirm: () => 'restore',
       extraActions: [{
         text: 'Discard draft',
@@ -897,6 +1020,45 @@ async function chooseSnippetDraft(draft, title) {
     });
   } catch {
     return 'empty';
+  }
+}
+
+async function chooseUnsafeSnippetDraft(draft, currentSnapshot) {
+  const body = document.createElement('div');
+  body.style.cssText = 'display:flex;flex-direction:column;gap:8px;font-size:13px;line-height:1.45;color:var(--text)';
+
+  const explanation = document.createElement('p');
+  explanation.style.margin = '0';
+  explanation.textContent = 'This draft belongs to a different or unverifiable profile/record. It cannot be attached to the current item.';
+  body.appendChild(explanation);
+
+  for (const [label, snapshot] of [['Current saved item', currentSnapshot], ['Local draft', draft.snapshot]]) {
+    const heading = document.createElement('strong');
+    heading.textContent = label;
+    body.appendChild(heading);
+    const comparison = document.createElement('pre');
+    comparison.style.cssText = 'margin:0;max-height:120px;overflow:auto;white-space:pre-wrap;word-break:break-word;background:var(--bg-secondary);padding:8px;border-radius:5px';
+    comparison.textContent = [snapshot.name || '(untitled)', snapshot.value || '', snapshot.description || '']
+      .filter(Boolean)
+      .join('\n');
+    body.appendChild(comparison);
+  }
+
+  try {
+    return await showModal({
+      title: 'Draft recovery required',
+      body,
+      cancelText: 'Open current',
+      confirmText: 'Recover as new copy',
+      onConfirm: () => 'recover',
+      extraActions: [{
+        text: 'Discard draft',
+        className: 'btn-danger',
+        onClick: () => 'discard',
+      }],
+    });
+  } catch {
+    return 'current';
   }
 }
 
@@ -941,17 +1103,58 @@ async function openNewSnippetEditor() {
 }
 
 async function openExistingSnippetEditor(shortcut) {
-  const key = getSnippetDraftKey(shortcut);
-  const savedSnapshot = snippetSnapshotFromShortcut(shortcut);
-  const draft = readSnippetDraft(key);
+  let nativeSnapshot;
+  try {
+    nativeSnapshot = await readContentSnapshot('snippet', shortcut);
+  } catch (err) {
+    showToast('Failed to open snippet: ' + errorMessage(err), 'error');
+    return;
+  }
+  const canonical = nativeSnapshot.model;
+  const baseline = baselineFromSnapshot(nativeSnapshot);
+  const savedSnapshot = snippetSnapshotFromShortcut(canonical);
+  const draftEntry = findSnippetDraft(canonical, baseline);
+  const sourceDraftKey = draftEntry?.key || null;
+  const draft = draftEntry?.draft || null;
   if (!draft || snippetSnapshotsEqual(draft.snapshot, savedSnapshot)) {
-    openEditor(shortcut);
+    openEditor(canonical, { baseline });
+    return;
+  }
+
+  let restoredBaseline = null;
+  if (!isSnippetRecoveryDraftKey(sourceDraftKey) && draftMatchesIdentity(draft, baseline)) {
+    try { restoredBaseline = baselineFromDraft(draft, 'snippet'); } catch {}
+  }
+  if (!restoredBaseline) {
+    const unsafeChoice = await chooseUnsafeSnippetDraft(draft, savedSnapshot);
+    if (unsafeChoice === 'discard') {
+      clearSnippetDraft(sourceDraftKey);
+      openEditor(canonical, { baseline });
+      return;
+    }
+    if (unsafeChoice === 'recover') {
+      openEditor(null, { draftSnapshot: draft.snapshot, sourceDraftKey });
+    } else {
+      if (!archiveUnsafeSnippetDraft(sourceDraftKey, canonical, baseline)) {
+        showToast('Could not protect the local draft. The current snippet was not opened.', 'error');
+        return;
+      }
+      openEditor(canonical, { baseline });
+    }
     return;
   }
 
   const choice = await chooseSnippetDraft(draft, 'Unsaved edit draft');
-  if (choice === 'discard') clearSnippetDraft(key);
-  openEditor(shortcut, choice === 'restore' ? { draftSnapshot: draft.snapshot } : {});
+  if (choice === 'discard') clearSnippetDraft(sourceDraftKey);
+  if (choice === 'restore') {
+    openEditor(restoredBaseline.snapshot.model, {
+      draftSnapshot: draft.snapshot,
+      baseline: restoredBaseline,
+      sourceDraftKey,
+    });
+    return;
+  }
+  openEditor(canonical, { baseline });
 }
 
 function isMarkdownLike(text) {
@@ -1688,10 +1891,15 @@ async function renderNoteView(shortcut) {
     unlinkBtn.style.cssText = 'padding:2px 10px;font-size:11px;flex-shrink:0';
     unlinkBtn.addEventListener('click', async () => {
       try {
-        await call('link_obsidian_note', { snippetId: shortcut.id, notePath: '' });
+        const snapshot = await readContentSnapshot('snippet', shortcut);
+        await call('link_obsidian_note', {
+          snippetId: shortcut.id,
+          notePath: '',
+          expectedRevision: expectedRevision(baselineFromSnapshot(snapshot)),
+        });
         showToast('Note unlinked', 'success');
         await loadShortcuts();
-      } catch (err) { showToast('Error: ' + err, 'error'); }
+      } catch (err) { showToast('Error: ' + errorMessage(err), 'error'); }
     });
     pathBar.appendChild(unlinkBtn);
     noteView.appendChild(pathBar);
@@ -1754,7 +1962,16 @@ async function renderNoteView(shortcut) {
   detailEl.appendChild(noteView);
 }
 
-async function openCreateNoteModal(shortcut) {
+async function openCreateNoteModal(shortcut, options = {}) {
+  let actionBaseline = options.baseline || null;
+  if (!actionBaseline) {
+    try {
+      actionBaseline = baselineFromSnapshot(await readContentSnapshot('snippet', shortcut));
+    } catch (err) {
+      showToast('Error preparing Obsidian export: ' + errorMessage(err), 'error');
+      return;
+    }
+  }
   const form = document.createElement('div');
   form.style.cssText = 'display:flex;flex-direction:column;gap:12px;min-width:350px';
 
@@ -1832,18 +2049,30 @@ async function openCreateNoteModal(shortcut) {
       const vault = vaultSelect.value;
       const folder = folderSelect.value;
       const filename = fnInput.value.trim();
-      if (!filename) { showToast('Filename is required', 'error'); return; }
-      try {
-        await call('create_obsidian_note', { snippetId: shortcut.id, vault, folder, filename });
-        showToast('Note created', 'success');
-        detailTab = 'note';
-        await loadShortcuts();
-      } catch (err) { showToast('Error: ' + err, 'error'); }
+      if (!filename) throw new Error('Filename is required');
+      const result = await call('create_obsidian_note', {
+        snippetId: shortcut.id, vault, folder, filename,
+        expectedRevision: expectedRevision(actionBaseline),
+      });
+      const committed = committedSnapshot(result, 'snippet', shortcut.id);
+      if (options.onCommitted) options.onCommitted(committed);
+      showToast('Note created', 'success');
+      detailTab = 'note';
+      await loadShortcuts();
     },
   }).catch(() => {});
 }
 
-async function openLinkNoteModal(shortcut) {
+async function openLinkNoteModal(shortcut, options = {}) {
+  let actionBaseline = options.baseline || null;
+  if (!actionBaseline) {
+    try {
+      actionBaseline = baselineFromSnapshot(await readContentSnapshot('snippet', shortcut));
+    } catch (err) {
+      showToast('Error preparing Obsidian link: ' + errorMessage(err), 'error');
+      return;
+    }
+  }
   const form = document.createElement('div');
   form.style.cssText = 'display:flex;flex-direction:column;gap:12px;min-width:350px';
 
@@ -1908,14 +2137,18 @@ async function openLinkNoteModal(shortcut) {
     onConfirm: async () => {
       const vault = vaultSelect.value;
       const file = fileSelect.value;
-      if (!file) { showToast('Select a note file', 'error'); return; }
+      if (!file) throw new Error('Select a note file');
       const notePath = vault + '/' + file;
-      try {
-        await call('link_obsidian_note', { snippetId: shortcut.id, notePath });
-        showToast('Note linked', 'success');
-        detailTab = 'note';
-        await loadShortcuts();
-      } catch (err) { showToast('Error: ' + err, 'error'); }
+      const result = await call('link_obsidian_note', {
+        snippetId: shortcut.id,
+        notePath,
+        expectedRevision: expectedRevision(actionBaseline),
+      });
+      const committed = committedSnapshot(result, 'snippet', shortcut.id);
+      if (options.onCommitted) options.onCommitted(committed);
+      showToast('Note linked', 'success');
+      detailTab = 'note';
+      await loadShortcuts();
     },
   }).catch(() => {});
 }
@@ -1996,8 +2229,20 @@ function renderPinnedSnippetPanel() {
     placeholderClass: 'snippet-chip-dnd-placeholder',
     sourceClass: 'snippet-chip-dnd-source',
     onReorder: async (ids) => {
-      await call('reorder_pinned_shortcuts', { ids });
-      await loadShortcuts();
+      try {
+        const baselines = ids.map(id => pinnedSnippetBaselines.get(Number(id)));
+        if (baselines.some(baseline => !baseline)) {
+          throw new Error('Displayed pinned-snippet revisions are no longer available');
+        }
+        await call('reorder_pinned_shortcuts', {
+          ids,
+          expectedRevisions: expectedRevisions(baselines),
+        });
+      } catch (err) {
+        showToast('Failed to reorder pinned snippets: ' + errorMessage(err), 'error');
+      } finally {
+        await loadShortcuts();
+      }
     },
   });
 }
@@ -2774,11 +3019,16 @@ async function copyAndHide(text) {
 async function toggleShortcutPinned(shortcut) {
   if (!shortcut?.id) return;
   try {
-    await call('set_shortcut_pinned', { id: shortcut.id, isPinned: !shortcut.is_pinned });
+    const snapshot = await readContentSnapshot('snippet', shortcut);
+    await call('set_shortcut_pinned', {
+      id: shortcut.id,
+      isPinned: !shortcut.is_pinned,
+      expectedRevision: expectedRevision(baselineFromSnapshot(snapshot)),
+    });
     showToast(shortcut.is_pinned ? 'Snippet unpinned' : 'Snippet pinned', 'success');
     await loadShortcuts();
   } catch (err) {
-    showToast('Failed to update pin: ' + err, 'error');
+    showToast('Failed to update pin: ' + errorMessage(err), 'error');
   }
 }
 
@@ -2793,10 +3043,13 @@ function focusWhenVisible(el) {
 
 function openEditor(shortcut, options = {}) {
   const isEdit = shortcut !== null;
-  const initialSnapshot = isEdit ? snippetSnapshotFromShortcut(shortcut) : emptySnippetSnapshot();
+  let recordModel = shortcut;
+  let editorBaseline = options.baseline || null;
+  let committedEditorSnapshot = isEdit ? snippetSnapshotFromShortcut(shortcut) : emptySnippetSnapshot();
   const draftSnapshot = options.draftSnapshot ? normalizeEditorSnapshot(options.draftSnapshot) : null;
-  const editorSnapshot = draftSnapshot || initialSnapshot;
-  const draftKey = getSnippetDraftKey(shortcut);
+  const editorSnapshot = draftSnapshot || committedEditorSnapshot;
+  let draftKey = getSnippetDraftKey(recordModel, editorBaseline);
+  const sourceDraftKey = options.sourceDraftKey || null;
 
   const form = document.createElement('div');
   form.style.cssText = 'display:flex;flex-direction:column;gap:12px';
@@ -2894,8 +3147,54 @@ function openEditor(shortcut, options = {}) {
   }
 
   function persistCurrentDraft() {
-    writeSnippetDraft(draftKey, getCurrentSnapshot(), initialSnapshot);
+    writeSnippetDraft(draftKey, getCurrentSnapshot(), committedEditorSnapshot, editorBaseline);
   }
+
+  function adoptCommittedSnapshot(snapshot) {
+    const previousDraftKey = draftKey;
+    editorBaseline = baselineFromSnapshot(snapshot);
+    recordModel = snapshot.model;
+    editorController.identity = {
+      id: recordModel?.id ?? null,
+      uuid: recordModel?.uuid ?? null,
+    };
+    committedEditorSnapshot = snippetSnapshotFromShortcut(recordModel);
+    draftKey = getSnippetDraftKey(recordModel, editorBaseline);
+    if (previousDraftKey !== draftKey) clearSnippetDraft(previousDraftKey);
+    if (sourceDraftKey !== draftKey) clearSnippetDraft(sourceDraftKey);
+    persistCurrentDraft();
+    return recordModel;
+  }
+
+  const conflict = document.createElement('div');
+  conflict.className = 'snippet-editor-conflict';
+  conflict.style.cssText = 'display:none;padding:7px 9px;border:1px solid var(--warning,#b8860b);border-radius:5px;color:var(--warning,#b8860b);font-size:12px';
+  form.appendChild(conflict);
+
+  const editorController = {
+    identity: {
+      id: recordModel?.id ?? null,
+      uuid: recordModel?.uuid ?? null,
+    },
+    isDirty: () => !snippetSnapshotsEqual(getCurrentSnapshot(), committedEditorSnapshot),
+    showConflict: (message) => {
+      conflict.textContent = message;
+      conflict.style.display = '';
+    },
+    refreshFromSnapshot: async (snapshot) => {
+      const overlay = form.closest('.modal-overlay');
+      const cancel = [...(overlay?.querySelectorAll('.modal-actions button') || [])]
+        .find(button => button.textContent.trim() === 'Cancel');
+      if (!cancel) return;
+      cancel.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (activeSnippetEditor !== null) return;
+      openEditor(snapshot.model, {
+        baseline: baselineFromSnapshot(snapshot),
+      });
+    },
+  };
+  activeSnippetEditor = editorController;
 
   function renderLinkRows() {
     linksContainer.innerHTML = '';
@@ -2976,12 +3275,21 @@ function openEditor(shortcut, options = {}) {
     unlinkBtn.textContent = 'Unlink';
     unlinkBtn.style.cssText = 'padding:2px 10px;font-size:11px;flex-shrink:0';
     unlinkBtn.addEventListener('click', async () => {
+      if (activeSnippetEditor?.isDirty?.()) {
+        showToast('Save snippet changes before changing its Obsidian link', 'error');
+        return;
+      }
       try {
-        await call('link_obsidian_note', { snippetId: shortcut.id, notePath: '' });
+        const result = await call('link_obsidian_note', {
+          snippetId: recordModel.id,
+          notePath: '',
+          expectedRevision: expectedRevision(editorBaseline),
+        });
+        adoptCommittedSnapshot(committedSnapshot(result, 'snippet', recordModel.id));
         noteSpan.textContent = '(unlinked)';
         unlinkBtn.disabled = true;
         showToast('Note unlinked', 'success');
-      } catch (err) { showToast('Error: ' + err, 'error'); }
+      } catch (err) { showToast('Error: ' + errorMessage(err), 'error'); }
     });
     noteRow.appendChild(unlinkBtn);
 
@@ -3005,7 +3313,21 @@ function openEditor(shortcut, options = {}) {
     createNoteBtn.className = 'btn-secondary';
     createNoteBtn.textContent = 'Create note';
     createNoteBtn.style.cssText = 'padding:2px 10px;font-size:11px;flex-shrink:0';
-    createNoteBtn.addEventListener('click', () => openCreateNoteModal(shortcut));
+    createNoteBtn.addEventListener('click', () => {
+      if (activeSnippetEditor?.isDirty?.()) {
+        showToast('Save snippet changes before exporting to Obsidian', 'error');
+        return;
+      }
+      openCreateNoteModal(recordModel, {
+        baseline: editorBaseline,
+        onCommitted: committed => {
+          const model = adoptCommittedSnapshot(committed);
+          noteHint.textContent = model.obsidian_note || 'No linked note';
+          createNoteBtn.disabled = true;
+          linkNoteBtn.disabled = true;
+        },
+      });
+    });
     noteRow.appendChild(createNoteBtn);
 
     const linkNoteBtn = document.createElement('button');
@@ -3013,7 +3335,21 @@ function openEditor(shortcut, options = {}) {
     linkNoteBtn.className = 'btn-secondary';
     linkNoteBtn.textContent = 'Link existing';
     linkNoteBtn.style.cssText = 'padding:2px 10px;font-size:11px;flex-shrink:0';
-    linkNoteBtn.addEventListener('click', () => openLinkNoteModal(shortcut));
+    linkNoteBtn.addEventListener('click', () => {
+      if (activeSnippetEditor?.isDirty?.()) {
+        showToast('Save snippet changes before changing its Obsidian link', 'error');
+        return;
+      }
+      openLinkNoteModal(recordModel, {
+        baseline: editorBaseline,
+        onCommitted: committed => {
+          const model = adoptCommittedSnapshot(committed);
+          noteHint.textContent = model.obsidian_note || 'No linked note';
+          createNoteBtn.disabled = true;
+          linkNoteBtn.disabled = true;
+        },
+      });
+    });
     noteRow.appendChild(linkNoteBtn);
 
     form.appendChild(noteRow);
@@ -3023,34 +3359,60 @@ function openEditor(shortcut, options = {}) {
     title: isEdit ? 'Edit Shortcut' : 'New Shortcut',
     body: form,
     onConfirm: async () => {
-      const name = nameInput.value.trim();
-      const value = valueInput.value;
-      const description = descInput.value.trim();
-      const validLinks = currentLinks.filter(l => l.url && l.url.trim());
-      const links = JSON.stringify(validLinks);
+      const sent = getCurrentSnapshot();
+      const name = sent.name.trim();
+      const value = sent.value;
+      const description = sent.description.trim();
+      const links = JSON.stringify(sent.links.filter(link => link.url && link.url.trim()));
 
       if (!name) throw new Error('Name is required');
       if (!value) throw new Error('Value is required');
 
       try {
-        if (isEdit) {
-          await call('update_shortcut', { id: shortcut.id, name, value, description, links });
+        const persisted = Boolean(recordModel?.id && editorBaseline);
+        if (persisted) {
+          const result = await call('update_shortcut', {
+            id: recordModel.id,
+            name,
+            value,
+            description,
+            links,
+            obsidianNote: recordModel.obsidian_note || '',
+            expectedRevision: expectedRevision(editorBaseline),
+          });
+          const committed = committedSnapshot(result, 'snippet', recordModel.id);
+          adoptCommittedSnapshot(committed);
           showToast('Shortcut updated', 'success');
         } else {
-          await call('create_shortcut', { name, value, description, links });
+          const result = await call('create_shortcut', { name, value, description, links, obsidianNote: '' });
+          const committed = committedSnapshot(result, 'snippet');
+          adoptCommittedSnapshot(committed);
           showToast('Shortcut created', 'success');
         }
+        const changedDuringSave = !snippetSnapshotsEqual(getCurrentSnapshot(), sent);
+        if (changedDuringSave) {
+          persistCurrentDraft();
+          activeSnippetEditor?.showConflict('Saved an earlier version. Your newer draft remains open.');
+          return false;
+        }
+        activeSnippetEditor = null;
         clearSnippetDraft(draftKey);
+        clearSnippetDraft(sourceDraftKey);
         await loadShortcuts();
       } catch (err) {
-        throw new Error('Error: ' + err);
+        throw new Error('Error: ' + errorMessage(err));
       }
     },
     onCancel: async () => {
-      if (snippetSnapshotsEqual(getCurrentSnapshot(), initialSnapshot)) return true;
+      if (snippetSnapshotsEqual(getCurrentSnapshot(), committedEditorSnapshot)) {
+        activeSnippetEditor = null;
+        return true;
+      }
       const discard = await confirmDiscardSnippetChanges();
       if (!discard) return false;
+      activeSnippetEditor = null;
       clearSnippetDraft(draftKey);
+      clearSnippetDraft(sourceDraftKey);
       return true;
     },
   }).catch(() => {});
@@ -3066,22 +3428,33 @@ function openEditor(shortcut, options = {}) {
   }
 }
 
-function confirmDelete(shortcut) {
+async function confirmDelete(shortcut) {
+  let snapshot;
+  try {
+    snapshot = await readContentSnapshot('snippet', shortcut);
+  } catch (err) {
+    showToast('Failed to prepare delete: ' + errorMessage(err), 'error');
+    return;
+  }
+  const baseline = baselineFromSnapshot(snapshot);
   const msg = document.createElement('p');
   msg.textContent = `Delete "${shortcut.name}"?`;
 
-  showModal({
-    title: 'Confirm Delete',
-    body: msg,
-    onConfirm: async () => {
-      try {
-        await call('delete_shortcut', { id: shortcut.id });
-        showToast('Shortcut deleted', 'success');
-        selectedIndex = Math.min(selectedIndex, shortcuts.length - 2);
-        await loadShortcuts();
-      } catch (err) {
-        showToast('Error: ' + err, 'error');
-      }
-    },
-  }).catch(() => {});
+  try {
+    await showModal({
+      title: 'Confirm Delete',
+      body: msg,
+      onConfirm: async () => {
+        await call('delete_shortcut', {
+          id: shortcut.id,
+          expectedRevision: expectedRevision(baseline),
+        });
+      },
+    });
+  } catch {
+    return;
+  }
+  showToast('Shortcut deleted', 'success');
+  selectedIndex = Math.min(selectedIndex, shortcuts.length - 2);
+  await loadShortcuts();
 }

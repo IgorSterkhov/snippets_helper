@@ -1,12 +1,17 @@
 pub mod models;
 pub mod queries;
+pub(crate) mod note_recovery;
 
 use rusqlite::Connection;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-pub struct DbState(pub Mutex<Connection>);
+#[derive(Clone)]
+pub struct DbState(pub Arc<Mutex<Connection>>);
 
 impl DbState {
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self(Arc::new(Mutex::new(conn)))
+    }
     /// Lock the DB mutex, recovering from poisoning. SQLite transactions
     /// are atomic, so a prior panic can't leave the DB in an inconsistent
     /// state — only the Rust-level guard flag is set. Recovering is safe
@@ -34,7 +39,12 @@ pub fn init_db() -> Result<DbState, rusqlite::Error> {
     let conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;
     run_migrations(&conn)?;
-    Ok(DbState(Mutex::new(conn)))
+    Ok(DbState::new(conn))
+}
+
+pub(crate) fn mcp_runtime_dir() -> Option<std::path::PathBuf> {
+    // Fail closed rather than placing a socket relative to the working directory.
+    dirs::data_dir().map(|dir| dir.join("keyboard-helper").join("agent-ipc"))
 }
 
 pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -562,6 +572,159 @@ pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch("ALTER TABLE exec_commands ADD COLUMN wsl_distro TEXT")
         .ok();
 
+    // Local-only recovery; UUID snapshots do not reference purgeable rows.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_operations (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            operation_id TEXT NOT NULL UNIQUE,
+            credential_id TEXT,
+            request_id TEXT,
+            payload_hash TEXT,
+            label TEXT NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('agent', 'user_undo')),
+            created_at TEXT NOT NULL,
+            committed_at_ms INTEGER NOT NULL,
+            mutation_count INTEGER NOT NULL,
+            result_json TEXT NOT NULL,
+            UNIQUE(credential_id, request_id)
+        );
+        CREATE INDEX IF NOT EXISTS agent_operations_rate ON agent_operations(credential_id, committed_at_ms);
+        CREATE TABLE IF NOT EXISTS agent_revisions (
+            operation_id TEXT NOT NULL REFERENCES agent_operations(operation_id),
+            unit_order INTEGER NOT NULL,
+            record_kind TEXT NOT NULL,
+            record_uuid TEXT NOT NULL,
+            before_json TEXT NOT NULL,
+            after_json TEXT NOT NULL,
+            undone_by TEXT REFERENCES agent_operations(operation_id),
+            PRIMARY KEY(operation_id, record_kind, record_uuid)
+        );
+        CREATE TABLE IF NOT EXISTS agent_owner_bindings (
+            record_kind TEXT NOT NULL,
+            record_uuid TEXT NOT NULL,
+            account_id TEXT NOT NULL CHECK(length(account_id) > 0),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(record_kind, record_uuid)
+        );
+        CREATE TABLE IF NOT EXISTS agent_local_profile (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            profile_uuid TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_mcp_access (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            modules TEXT NOT NULL,
+            note_folders TEXT NOT NULL,
+            credential_id TEXT,
+            secret_hash BLOB,
+            CHECK ((credential_id IS NULL AND secret_hash IS NULL) OR
+                   (credential_id IS NOT NULL AND secret_hash IS NOT NULL AND length(secret_hash)=32))
+        );
+        CREATE TABLE IF NOT EXISTS agent_backups (
+            day TEXT PRIMARY KEY,
+            profile_uuid TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            filename TEXT NOT NULL UNIQUE,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL
+        );"
+    )?;
+    conn.execute("INSERT OR IGNORE INTO agent_local_profile(singleton,profile_uuid) VALUES(1,?1)", [uuid::Uuid::new_v4().to_string()])?;
+
+    // Local-only fencing: catches settings A → B → A, including SQL writers
+    // and other app processes. These tables never participate in cloud sync.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_session_generation (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO sync_session_generation VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS sync_cursor_context (
+            computer_id TEXT PRIMARY KEY, api_url TEXT NOT NULL,
+            account_id TEXT NOT NULL, generation INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_comparison_identity (
+            computer_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, profile TEXT NOT NULL,
+            endpoint TEXT NOT NULL, ca_hash TEXT NOT NULL, account TEXT NOT NULL, epoch TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_comparisons (
+            id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('notes','shortcuts')),
+            record_uuid TEXT NOT NULL, label TEXT NOT NULL, local_at TEXT NOT NULL, remote_at TEXT,
+            local_status TEXT NOT NULL, remote_status TEXT NOT NULL DEFAULT 'not_observed',
+            local_json TEXT, remote_json TEXT, UNIQUE(scope,kind,record_uuid)
+        );
+        CREATE INDEX IF NOT EXISTS sync_comparison_page ON sync_comparisons(scope,id DESC);
+        CREATE TABLE IF NOT EXISTS sync_comparison_holds (
+            comparison_id INTEGER PRIMARY KEY REFERENCES sync_comparisons(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS sync_comparison_hold_folders (
+            comparison_id INTEGER NOT NULL REFERENCES sync_comparison_holds(comparison_id) ON DELETE CASCADE,
+            folder_uuid TEXT NOT NULL, PRIMARY KEY(comparison_id,folder_uuid)
+        );
+        CREATE TABLE IF NOT EXISTS sync_resolution_archives (
+            id INTEGER PRIMARY KEY, comparison_id INTEGER NOT NULL REFERENCES sync_comparisons(id),
+            saved_at TEXT NOT NULL, preimage TEXT NOT NULL, restored_uuid TEXT
+        );
+        CREATE INDEX IF NOT EXISTS sync_archive_page ON sync_resolution_archives(comparison_id,id DESC);
+        CREATE TABLE IF NOT EXISTS sync_note_delete_receipts (
+            scope TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('notes','note_folders')), uuid TEXT NOT NULL,
+            PRIMARY KEY(scope,kind,uuid)
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_folder_receipt_on_change AFTER UPDATE ON note_folders
+        WHEN OLD.uuid IS NOT NEW.uuid OR OLD.id IS NOT NEW.id OR OLD.name IS NOT NEW.name OR
+             OLD.sort_order IS NOT NEW.sort_order OR OLD.parent_id IS NOT NEW.parent_id OR
+             OLD.updated_at IS NOT NEW.updated_at OR OLD.user_id IS NOT NEW.user_id OR
+             OLD.sync_status IS NOT NEW.sync_status BEGIN
+            DELETE FROM sync_note_delete_receipts WHERE kind='note_folders' AND uuid=OLD.uuid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS clear_folder_receipt_on_delete AFTER DELETE ON note_folders BEGIN
+            DELETE FROM sync_note_delete_receipts WHERE kind='note_folders' AND uuid=OLD.uuid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS clear_note_receipt_on_folder_rekey AFTER UPDATE OF uuid,id ON note_folders
+        WHEN OLD.uuid IS NOT NEW.uuid OR OLD.id IS NOT NEW.id BEGIN
+            DELETE FROM sync_note_delete_receipts WHERE kind='notes' AND uuid IN
+                (SELECT n.uuid FROM notes n WHERE n.folder_id IN (OLD.id,NEW.id));
+        END;
+        CREATE TRIGGER IF NOT EXISTS clear_note_receipt_on_change AFTER UPDATE ON notes
+        WHEN OLD.uuid IS NOT NEW.uuid OR OLD.id IS NOT NEW.id OR OLD.folder_id IS NOT NEW.folder_id OR
+             OLD.title IS NOT NEW.title OR OLD.content IS NOT NEW.content OR OLD.created_at IS NOT NEW.created_at OR
+             OLD.is_pinned IS NOT NEW.is_pinned OR OLD.pinned_sort_order IS NOT NEW.pinned_sort_order OR
+             OLD.updated_at IS NOT NEW.updated_at OR OLD.user_id IS NOT NEW.user_id OR OLD.sync_status IS NOT NEW.sync_status BEGIN
+            DELETE FROM sync_note_delete_receipts WHERE kind='notes' AND uuid=OLD.uuid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS clear_note_receipt_on_delete AFTER DELETE ON notes BEGIN
+            DELETE FROM sync_note_delete_receipts WHERE kind='notes' AND uuid=OLD.uuid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_settings_insert AFTER INSERT ON app_settings
+        WHEN NEW.setting_key IN ('sync_api_url','sync_api_key','sync_ca_cert') BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE computer_id=NEW.computer_id AND setting_key='sync_user_id';
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_settings_update AFTER UPDATE ON app_settings
+        WHEN (OLD.setting_key IN ('sync_api_url','sync_api_key','sync_ca_cert')
+              OR NEW.setting_key IN ('sync_api_url','sync_api_key','sync_ca_cert'))
+             AND (OLD.setting_value IS NOT NEW.setting_value OR OLD.computer_id IS NOT NEW.computer_id OR OLD.setting_key IS NOT NEW.setting_key) BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE computer_id IN (OLD.computer_id,NEW.computer_id) AND setting_key='sync_user_id';
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_settings_delete AFTER DELETE ON app_settings
+        WHEN OLD.setting_key IN ('sync_api_url','sync_api_key','sync_ca_cert') BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE computer_id=OLD.computer_id AND setting_key='sync_user_id';
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_profile_insert AFTER INSERT ON agent_local_profile BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE setting_key='sync_user_id';
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_profile_update AFTER UPDATE ON agent_local_profile BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE setting_key='sync_user_id';
+        END;
+        CREATE TRIGGER IF NOT EXISTS sync_profile_delete AFTER DELETE ON agent_local_profile BEGIN
+            UPDATE sync_session_generation SET generation=generation+1 WHERE singleton=1;
+            DELETE FROM app_settings WHERE setting_key='sync_user_id';
+        END;"
+    )?;
+
     // Migration (v1.3.30): normalize API-pulled ISO datetime strings to the
     // canonical desktop SQLite format so UI queries and SQL LWW comparisons
     // read `updated_at` / `created_at` consistently.
@@ -708,6 +871,12 @@ mod tests {
             .collect();
 
         let expected = vec![
+            "agent_backups",
+            "agent_local_profile",
+            "agent_mcp_access",
+            "agent_operations",
+            "agent_owner_bindings",
+            "agent_revisions",
             "app_settings",
             "clickhouse_doc_changes",
             "clickhouse_doc_pages",
@@ -732,6 +901,14 @@ mod tests {
             "sql_macrosing_templates",
             "sql_table_analyzer_templates",
             "superset_settings",
+            "sync_comparison_hold_folders",
+            "sync_comparison_holds",
+            "sync_comparison_identity",
+            "sync_comparisons",
+            "sync_cursor_context",
+            "sync_note_delete_receipts",
+            "sync_resolution_archives",
+            "sync_session_generation",
             "task_categories",
             "task_checkboxes",
             "task_links",

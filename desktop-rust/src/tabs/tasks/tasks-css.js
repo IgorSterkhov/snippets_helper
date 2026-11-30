@@ -540,6 +540,26 @@ export function tasksCSS() {
   padding: 12px;
   display: flex; flex-direction: column; gap: 14px;
 }
+.task-editor-conflict,
+.task-editor-draft-recovery {
+  margin: 0 12px 8px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-tertiary));
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+}
+.task-editor-body > .task-editor-draft-recovery {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.task-editor-draft-recovery > span { flex: 1 1 260px; }
 .task-editor-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .task-editor-row.top { align-items: flex-start; }
 .task-editor-label {

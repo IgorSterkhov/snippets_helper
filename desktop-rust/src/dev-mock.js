@@ -13,6 +13,12 @@
   function storeSet(key, value) {
     localStorage.setItem(LS_PREFIX + key, JSON.stringify(value));
   }
+  // Test fixture, not a Tauri command or a production settings API.
+  window.__mockSetTrustedWrites = enabled => {
+    const settings = storeGet('settings', {});
+    settings['agent.trusted_writes_enabled'] = String(enabled);
+    storeSet('settings', settings);
+  };
   function nextId(key) {
     const k = LS_PREFIX + '__seq.' + key;
     const cur = parseInt(localStorage.getItem(k) || '0') + 1;
@@ -936,6 +942,7 @@
       return s[key] ?? null;
     },
     async set_setting({ key, value }) {
+      if (key === 'agent.trusted_writes_enabled') throw new Error('Reserved agent permission');
       const s = storeGet('settings', {});
       s[key] = value;
       storeSet('settings', s);
@@ -1217,16 +1224,19 @@
         return nameMatch && qMatch;
       });
     },
-    async create_shortcut(args) {
+    async create_shortcut({name, value, description, links, obsidianNote}) {
       return createItem('shortcuts', {
         uuid: uuid(),
-        ...args,
-        obsidian_note: args.obsidian_note ?? null,
+        name, value, description,
+        links: typeof links === 'string' ? links : JSON.stringify(links || []),
+        obsidian_note: obsidianNote ?? '',
         is_pinned: false,
         pinned_sort_order: 0,
       });
     },
-    async update_shortcut({ id, ...patch }) { return updateItem('shortcuts', id, patch); },
+    async update_shortcut({ id, name, value, description, links, obsidianNote }) {
+      return updateItem('shortcuts', id, {name, value, description, links, obsidian_note:obsidianNote??''});
+    },
     async set_shortcut_pinned({ id, isPinned }) {
       const shortcuts = storeGet('shortcuts', []);
       const targetId = Number(id);
@@ -1300,10 +1310,18 @@
     },
 
     // ── Obsidian ────────────────────────────────────────
-    async list_obsidian_vaults() { return []; },
-    async list_obsidian_folders() { return []; },
-    async list_obsidian_files() { return []; },
-    async create_obsidian_note() { throw new Error('Obsidian not configured in mock'); },
+    async list_obsidian_vaults() { return window.__mockObsidianVaults || []; },
+    async list_obsidian_folders({ vault }) { return window.__mockObsidianFolders?.[vault] || []; },
+    async list_obsidian_files({ vault }) { return window.__mockObsidianFiles?.[vault] || []; },
+    async create_obsidian_note({ snippetId, vault, folder, filename }) {
+      if (!vault) throw new Error('Obsidian not configured in mock');
+      const path = `${vault}/${folder && folder !== '(root)' ? folder + '/' : ''}${filename}.md`;
+      if (window.__mockObsidianCreateMode === 'partial-link-failure') {
+        throw new Error(`Obsidian file exported to ${path}, but database link failed: mock link failure`);
+      }
+      updateItem('shortcuts', snippetId, { obsidian_note: path });
+      return { path };
+    },
     async read_obsidian_note() { return '# Mock note\n\n```bash\necho note\n```'; },
     async link_obsidian_note({ snippetId, notePath }) {
       return updateItem('shortcuts', snippetId, { obsidian_note: notePath || null });
@@ -1325,8 +1343,8 @@
     async get_share_link({ itemType, itemUuid }) {
       return shareLinks.get(shareKey(itemType, itemUuid)) || null;
     },
-    async create_share_link({ itemType, itemUuid }) {
-      recordMockCall('create_share_link', { itemType, itemUuid });
+    async create_share_link({ itemType, itemUuid, publicationGuard }) {
+      recordMockCall('create_share_link', { itemType, itemUuid, publicationGuard });
       const key = shareKey(itemType, itemUuid);
       if (!shareLinks.has(key)) {
         shareLinks.set(key, mockShareLink(itemType, itemUuid));
@@ -1342,8 +1360,8 @@
     async get_telegraph_page({ itemType, itemUuid }) {
       return telegraphPages.get(shareKey(itemType, itemUuid)) || null;
     },
-    async publish_telegraph_page({ itemType, itemUuid }) {
-      recordMockCall('publish_telegraph_page', { itemType, itemUuid });
+    async publish_telegraph_page({ itemType, itemUuid, publicationGuard }) {
+      recordMockCall('publish_telegraph_page', { itemType, itemUuid, publicationGuard });
       if (window.__mockFailTelegraphPublish) {
         throw new Error('HTTP 502 Bad Gateway: {"detail":"Telegraph publish failed: Telegra.ph API timeout"}');
       }
@@ -1415,13 +1433,59 @@
     },
 
     // ── Sync / Update ───────────────────────────────────
-    async trigger_sync() {
-      const entry = recordMockCall('trigger_sync');
+    async open_sync_comparison() {
+      document.querySelector('[data-mock-comparison]')?.remove();
+      const shell=document.createElement('dialog');shell.dataset.mockComparison='';
+      const root=document.createElement('section'), close=document.createElement('button');
+      let dispose;
+      close.textContent='Close'; close.onclick=()=>shell.close(); shell.onclose=()=>{dispose?.();shell.remove();};
+      shell.append(close,root);document.body.append(shell);shell.showModal();
+      const {renderInspector}=await import('./sync-comparison/view.js');
+      const invoke=cmd=>args=>window.__TAURI__.core.invoke(cmd,args);
+      dispose=renderInspector(root,invoke('read_sync_comparison'),invoke('fetch_sync_comparison'),
+        invoke('accept_sync_comparison'),invoke('restore_sync_comparison'));
+    },
+    async fetch_sync_comparison({id,context}) {
+      const epoch=window.__mockComparisonContext||'mock-verified';
+      if(context!==epoch) throw Error('Comparison context changed');
+      const r=(window.__mockComparisonEntries||[]).find(r=>r.id===id && r.paused);
+      if(!r)throw Error('Comparison context changed');
+      const current=(window.__mockFreshComparisonEntries||[]).find(r=>r.id===id);
+      if(!current)throw Error('No fresh server response in this test fixture.');
+      return {...structuredClone(current),context,id};
+    },
+    async accept_sync_comparison({id,context,proof}){
+      const current=await window.__TAURI__.core.invoke('fetch_sync_comparison',{id,context});
+      if(!proof||proof!==current.proof)throw Error('Check current versions again.');
+      const row=window.__mockComparisonEntries.find(r=>r.id===id);
+      const archive={id:(row.archives?.[0]?.id||0)+1,at:now(),restored:false};
+      row.archives=[archive,...(row.archives||[])];row.paused=false;
+      window.__mockComparisonContext=crypto.randomUUID();
+      return {context:window.__mockComparisonContext,archive_id:archive.id};
+    },
+    async restore_sync_comparison({id,context,archive}){
+      if(context!==window.__mockComparisonContext)throw Error('Comparison context changed');
+      const item=window.__mockComparisonEntries.find(r=>r.id===id)?.archives?.find(a=>a.id===archive);
+      if(!item)throw Error('Unknown recovery copy');
+      const created=!item.restored;item.restored=true;return {created};
+    },
+    async read_sync_comparison({id,before,context,probe}={}) {
+      const entries=window.__mockComparisonEntries||[];
+      const epoch=window.__mockComparisonContext||'mock-verified';
+      if((context!=null||id!=null||before!=null||probe) && epoch!==context)throw Error('Comparison context changed');
+      if(probe)return {context:epoch};
+      if(id!=null){const entry=entries.find(r=>r.id===id);if(!entry)throw Error('Comparison no longer available');return structuredClone(entry);}
+      return {context:epoch,rows:entries.filter(r=>before==null||r.id<before).toSorted((a,b)=>b.id-a.id).slice(0,30)
+        .map(({local,remote,...metadata})=>structuredClone(metadata))};
+    },
+    async trigger_sync(args = {}) {
+      const entry = recordMockCall('trigger_sync',args);
       window.__mockLastSyncCall = entry.seq;
       if (typeof window.__mockTriggerSync === 'function') {
-        return await window.__mockTriggerSync();
+        return await window.__mockTriggerSync(args);
       }
-      return { timestamp: now(), push: { total: 0, shortcuts: 0, notes: 0 }, pull: { total: 0, shortcuts: 0, notes: 0 } };
+      return { timestamp: now(), publication_guard: args.itemUuid ? 'mock-record-proof' : null,
+        push: { total: 0, shortcuts: 0, notes: 0 }, pull: { total: 0, shortcuts: 0, notes: 0 } };
     },
     async register_sync({ apiUrl, name }) { return { api_key: 'mock-key-' + name, computer_id: 'mock-cid' }; },
     async check_sync_health() { return { ok: true, latency_ms: 15 }; },
@@ -1528,6 +1592,9 @@
       storeSet('note_folders', folders);
     },
     async delete_note_folder({ id }) {
+      const folders = storeGet('note_folders', []);
+      if (!folders.some(f => f.id === id)) throw new Error('Folder is no longer available; refresh Notes.');
+      if (folders.some(f => f.parent_id === id)) throw new Error('Move the subfolders before deleting this folder.');
       deleteItem('note_folders', id);
       const notes = storeGet('notes', []).filter(n => n.folder_id !== id);
       storeSet('notes', notes);
@@ -3029,6 +3096,151 @@
     },
   };
 
+  // Native content contracts. No editor opts into trusted writes in this slice.
+  const contentTables = {note:'notes', snippet:'shortcuts', task:'tasks', checkbox:'task_checkboxes', task_link:'task_links'};
+  function contentError(code, message) { return {code, message}; }
+  function contentModel(kind, id, uuidValue) {
+    const table = contentTables[kind];
+    if (!table) throw contentError('invalid', 'Unknown content kind');
+    const matches = storeGet(table, []).filter(x => uuidValue != null ? x.uuid === uuidValue : Number(x.id) === Number(id));
+    if (matches.length !== 1) throw contentError('not_found', 'Missing or ambiguous content');
+    if (matches[0].sync_status === 'deleted') throw contentError('deleted', 'Content was deleted');
+    return structuredClone(matches[0]);
+  }
+  function relationUuid(table, id) {
+    if (id == null) return null;
+    const model = storeGet(table, []).find(x => Number(x.id) === Number(id) && x.sync_status !== 'deleted');
+    if (!model) throw contentError('conflict', 'Content relation no longer exists');
+    return model.uuid;
+  }
+  function canonicalContent(kind, m) {
+    let fields;
+    if (kind === 'note') fields = {folder_uuid:relationUuid('note_folders',m.folder_id), title:m.title||'', content:m.content||'', is_pinned:!!m.is_pinned,pinned_sort_order:m.pinned_sort_order||0};
+    if (kind === 'snippet') fields = {name:m.name||'',value:m.value||'',description:m.description||'',links:(Array.isArray(m.links)?m.links:JSON.parse(m.links||'[]')).map(({title,url})=>({title,url})),obsidian_note:m.obsidian_note||'',is_pinned:!!m.is_pinned,pinned_sort_order:m.pinned_sort_order||0};
+    if (kind === 'task') fields = {title:m.title||'',notes_md:m.notes_md||'',category_uuid:relationUuid('task_categories',m.category_id),status_uuid:relationUuid('task_statuses',m.status_id),is_pinned:!!m.is_pinned,bg_color:m.bg_color??null,tracker_url:m.tracker_url??null,sort_order:m.sort_order||0,
+      checkboxes:storeGet('task_checkboxes',[]).filter(x=>Number(x.task_id)===Number(m.id)&&x.sync_status!=='deleted').sort((a,b)=>String(a.uuid).localeCompare(String(b.uuid))).map(x=>canonicalContent('checkbox',x)),
+      links:storeGet('task_links',[]).filter(x=>Number(x.task_id)===Number(m.id)&&x.sync_status!=='deleted').sort((a,b)=>String(a.uuid).localeCompare(String(b.uuid))).map(x=>canonicalContent('task_link',x))};
+    if (kind === 'checkbox') fields = {task_uuid:relationUuid('tasks',m.task_id),parent_uuid:relationUuid('task_checkboxes',m.parent_id),text:m.text||'',is_checked:!!m.is_checked,sort_order:m.sort_order||0};
+    if (kind === 'task_link') fields = {task_uuid:relationUuid('tasks',m.task_id),url:m.url||'',label:m.label??null,sort_order:m.sort_order||0};
+    // Opaque deterministic test witness; native uses canonical SHA-256.
+    return {target:{kind,uuid:m.uuid},revision:'mock-v1:'+JSON.stringify({kind,uuid:m.uuid,owner:m.user_id||'',fields}),fields};
+  }
+  function contentSnapshot(kind, id, uuidValue, withParent=true) {
+    const model = contentModel(kind,id,uuidValue);
+    if(kind==='snippet') {model.links=JSON.stringify((Array.isArray(model.links)?model.links:JSON.parse(model.links||'[]')).map(({title,url})=>({title,url})));model.obsidian_note=model.obsidian_note||'';}
+    let profileId = storeGet('agent_profile_id',null);
+    if (!profileId) {profileId=uuid();storeSet('agent_profile_id',profileId);}
+    const result = {profile_id:profileId,record:canonicalContent(kind,model),model,checkboxes:[],links:[]};
+    if (kind === 'task') {
+      result.checkboxes=storeGet('task_checkboxes',[]).filter(x=>Number(x.task_id)===Number(id??model.id)&&x.sync_status!=='deleted');
+      result.links=storeGet('task_links',[]).filter(x=>Number(x.task_id)===Number(id??model.id)&&x.sync_status!=='deleted');
+    }
+    if (withParent && (kind==='checkbox'||kind==='task_link')) result.task=contentSnapshot('task',model.task_id,null,false);
+    return structuredClone(result);
+  }
+  function trustedContentEnabled() {
+    const value=storeGet('settings',{})['agent.trusted_writes_enabled'];
+    if (value==null||value==='false') return false;
+    if (value==='true') return true;
+    throw contentError('settings','Malformed trusted-write setting; editing blocked');
+  }
+  handlers.get_content_snapshot = async ({kind,id,uuid:uuidValue}) => {
+    if ((id==null)===(uuidValue==null)) throw contentError('invalid','Provide exactly one local ID or UUID');
+    return contentSnapshot(kind,id,uuidValue);
+  };
+  const mockMcpAccessKey = 'agent_mcp_access_mock';
+  function mockMcpStatus() {
+    const saved = storeGet(mockMcpAccessKey, {enabled: false, modules: [], note_folder_uuids: [], has_credential: false});
+    return {...saved, endpoint: saved.enabled && saved.has_credential ? 'mock://local-mcp' : null, endpoint_error: null};
+  }
+  handlers.agent_get_settings = async () => mockMcpStatus();
+  handlers.agent_set_settings = async ({settings}) => {
+    const keys = ['enabled', 'modules', 'note_folder_uuids'];
+    const modules = settings?.modules;
+    const folders = settings?.note_folder_uuids;
+    if (!settings || Object.keys(settings).some(key => !keys.includes(key)) || typeof settings.enabled !== 'boolean' ||
+        !Array.isArray(modules) || modules.length > 3 || new Set(modules).size !== modules.length ||
+        modules.some(module => !['notes', 'snippets', 'tasks'].includes(module)) ||
+        !Array.isArray(folders) || folders.length > 512 || new Set(folders).size !== folders.length ||
+        folders.some(folder => typeof folder !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(folder))) {
+      throw contentError('invalid', 'Invalid MCP module or folder permissions');
+    }
+    storeSet(mockMcpAccessKey, {...settings, has_credential: settings.enabled && mockMcpStatus().has_credential});
+    return mockMcpStatus();
+  };
+  handlers.agent_rotate_credential = async () => {
+    const {endpoint, endpoint_error, ...saved} = mockMcpStatus();
+    if (!saved.enabled) throw contentError('unauthorized', 'MCP access is disabled');
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+    storeSet(mockMcpAccessKey, {...saved, has_credential: true});
+    return {token, status: mockMcpStatus()};
+  };
+  handlers.delete_task_checkbox = async ({id}) => {
+    const items=storeGet('task_checkboxes',[]), removed=new Set([Number(id)]);
+    let previous=-1;
+    while(previous!==removed.size) {previous=removed.size;for(const row of items) if(removed.has(Number(row.parent_id))) removed.add(Number(row.id));}
+    storeSet('task_checkboxes',items.map(x=>removed.has(Number(x.id))?{...x,sync_status:'deleted',updated_at:now()}:x));
+  };
+  for (const [command,table,field] of [
+    ['delete_task_category','task_categories','category_id'],
+    ['delete_task_status','task_statuses','status_id'],
+  ]) {
+    handlers[command]=async({id})=>{
+      updateItem(table,Number(id),{sync_status:'deleted'});
+      storeSet('tasks',storeGet('tasks',[]).map(task=>Number(task[field])===Number(id)?{...task,[field]:null,updated_at:now(),sync_status:'pending'}:task));
+    };
+  }
+  const contentCommands = {
+    update_note:['note'],delete_note:['note'],reorder_pinned_notes:['note','many'],create_note:['note','create'],
+    update_shortcut:['snippet'],delete_shortcut:['snippet'],set_shortcut_pinned:['snippet'],reorder_pinned_shortcuts:['snippet','many'],create_shortcut:['snippet','create'],
+    link_obsidian_note:['snippet','obsidian'],create_obsidian_note:['snippet','obsidian'],
+    update_task:['task'],delete_task:['task'],reorder_tasks:['task','many'],create_task:['task','create'],
+    update_task_checkbox:['checkbox','child'],delete_task_checkbox:['checkbox','child'],
+    update_task_link:['task_link','child'],delete_task_link:['task_link','child'],
+    create_task_checkbox:['task','create_child'],create_task_link:['task','create_child'],reorder_task_checkboxes:['task','children'],reorder_task_links:['task','children'],
+    delete_note_folder:['note','metadata'],delete_task_category:['task','metadata'],delete_task_status:['task','metadata'],
+  };
+  for (const [command,[kind,mode]] of Object.entries(contentCommands)) {
+    const original=handlers[command];
+    handlers[command]=async args => {
+      const enabled=trustedContentEnabled();
+      window.__mockContentGuardLog = window.__mockContentGuardLog || [];
+      window.__mockContentGuardLog.push({command,args:structuredClone(args)});
+      if(enabled&&window.__mockFailContentBackup) throw contentError('backup','Recovery backup failed');
+      if (window.__mockContentDelayMs) {
+        await new Promise(resolve => setTimeout(resolve, Number(window.__mockContentDelayMs) || 0));
+      }
+      let targets=[];
+      if(mode==='many') {
+        const ids=args.ids||[], revisions=args.expectedRevisions;
+        if(new Set(ids.map(Number)).size!==ids.length) throw contentError('invalid','Duplicate reordered ID');
+        if(revisions!=null && (revisions.length!==ids.length||new Set(revisions.map(x=>Number(x.id))).size!==ids.length||ids.some(id=>!revisions.some(x=>Number(x.id)===Number(id))))) throw contentError('invalid','Revision IDs must exactly match reordered IDs');
+        targets=ids.map(id=>({kind,id,revision:revisions?.find(x=>Number(x.id)===Number(id))?.revision}));
+      } else if(mode!=='create'&&mode!=='metadata') {
+        const parentMode=mode==='child'||mode==='children'||mode==='create_child';
+        const id=mode==='child'?contentModel(kind,args.id).task_id:parentMode?args.taskId:mode==='obsidian'?args.snippetId:args.id;
+        targets=[{kind:parentMode?'task':kind,id,revision:args.expectedRevision}];
+      }
+      for(const target of targets) {
+        const current=contentSnapshot(target.kind,target.id);
+        if ((target.revision!=null&&target.revision!==current.record.revision)||(enabled&&target.revision==null)) throw contentError('conflict','Record changed or editor has no original revision');
+      }
+      const {expectedRevision,expectedRevisions,...cleanArgs}=args;
+      const saved=new Map([...Object.values(contentTables),'note_folders','task_categories','task_statuses'].map(table=>[table,storeGet(table,[])]));
+      try {
+        const model=await original(cleanArgs);
+        const snapshots=targets.flatMap(target=>{
+          try{return [contentSnapshot(target.kind,target.id)];}catch(e){if(e.code==='deleted'||e.code==='not_found')return [];throw e;}
+        });
+        if(mode==='create') return {...model,snapshots:[contentSnapshot(kind,model.id)]};
+        if(command==='create_obsidian_note') return {...model,snapshots:[contentSnapshot(kind,args.snippetId)]};
+        if(mode==='metadata') return model;
+        return mode==='create_child'?{...model,snapshots}:{snapshots};
+      } catch(error) {for(const [table,data] of saved) storeSet(table,data);throw error;}
+    };
+  }
+  let contentQueue=Promise.resolve();
+
   ensureFixtures();
 
   async function invoke(command, args = {}) {
@@ -3038,6 +3250,11 @@
       return null;
     }
     try {
+      if(command==='get_content_snapshot'||contentCommands[command]) {
+        const result=contentQueue.then(()=>h(args));
+        contentQueue=result.catch(()=>{});
+        return await result;
+      }
       return await h(args);
     } catch (e) {
       console.error('[mock] handler error:', command, e);

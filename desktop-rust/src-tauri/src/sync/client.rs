@@ -1,7 +1,9 @@
 use reqwest::Client;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::time::Duration;
+#[cfg(test)]
 use std::sync::Mutex;
 
 use super::schema::SYNCED_TABLES;
@@ -13,44 +15,50 @@ pub struct SyncClient {
     api_key: String,
 }
 
+impl super::coordinator::Transport for SyncClient {
+    async fn request(&self, path: &'static str, body: Option<Value>) -> Result<Value,String> {
+        let url = format!("{}{}",self.api_url,path);
+        let request = match body {
+            Some(body) => self.client.post(url).json(&body),
+            None => self.client.get(url),
+        };
+        let request = if path == "/v1/auth/me" { request.timeout(Duration::from_secs(10)) } else { request };
+        let response = request.bearer_auth(&self.api_key).send().await
+            .map_err(|e|format!("Sync request failed ({path}): {e}"))?;
+        if !response.status().is_success() { return Err(format!("Sync request failed ({path}): HTTP {}",response.status())); }
+        response.json().await.map_err(|e|format!("Invalid sync response ({path}): {e}"))
+    }
+}
+
 impl SyncClient {
-    /// Build a new SyncClient.
-    ///
-    /// * If `ca_cert` points to an existing file its contents are used as a
-    ///   custom root certificate.
-    /// * Otherwise, when the URL is HTTPS, invalid (self-signed) certs are
-    ///   accepted -- matching the Python client behaviour.
-    pub fn new(api_url: &str, api_key: &str, ca_cert: Option<&str>) -> Result<Self, String> {
-        let mut builder = Client::builder().timeout(std::time::Duration::from_secs(30));
-
-        let mut used_ca = false;
-        if let Some(path) = ca_cert {
-            if Path::new(path).is_file() {
-                let pem = std::fs::read(path).map_err(|e| format!("read CA cert: {e}"))?;
-                let cert = reqwest::Certificate::from_pem(&pem)
-                    .map_err(|e| format!("parse CA cert: {e}"))?;
-                builder = builder.add_root_certificate(cert);
-                used_ca = true;
-            }
-        }
-
-        if !used_ca && api_url.starts_with("https://") {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| format!("build http client: {e}"))?;
-
+    pub(super) fn from_session(session: &super::session::Session) -> Result<Self,String> {
         Ok(Self {
-            client,
+            client: super::https_client_with_pem(&session.api_url,session.ca_pem.as_deref(),Duration::from_secs(30))?,
+            api_url: session.api_url.trim_end_matches('/').to_owned(),
+            api_key: session.api_key.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new(api_url: &str, api_key: &str, ca_cert: Option<&str>) -> Result<Self, String> {
+        Ok(Self {
+            client: super::https_client(api_url, ca_cert, Duration::from_secs(30))?,
             api_url: api_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
         })
     }
 
+    #[cfg(test)]
+    pub async fn account_id(&self) -> Result<String, String> {
+        use super::coordinator::Transport;
+        let data = self.request("/v1/auth/me",None).await?;
+        data["user_id"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned)
+            .ok_or_else(|| "Missing user_id in sync identity response".into())
+    }
+
     // ── Push ────────────────────────────────────────────────────
 
+    #[cfg(test)]
     pub async fn push(
         &self,
         db: &Mutex<rusqlite::Connection>,
@@ -67,22 +75,8 @@ impl SyncClient {
         }
 
         // Phase 2: HTTP push (no lock held)
-        let body = json!({ "changes": changes });
-
-        let resp = self
-            .client
-            .post(format!("{}/v1/sync/push", self.api_url))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("push request: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("push failed: HTTP {}", resp.status()));
-        }
-
-        let result: Value = resp.json().await.map_err(|e| format!("push json: {e}"))?;
+        use super::coordinator::Transport;
+        let result = self.request("/v1/sync/push",Some(json!({"changes":changes}))).await?;
 
         // Phase 3: post-process (lock held briefly)
         {
@@ -105,7 +99,7 @@ impl SyncClient {
         Ok(json!({ "pushed": pushed, "total": total }))
     }
 
-    fn collect_pending(
+    pub(super) fn collect_pending(
         &self,
         conn: &rusqlite::Connection,
     ) -> Result<
@@ -359,6 +353,7 @@ impl SyncClient {
         Ok((changes, deleted_uuids, pending_names))
     }
 
+    #[cfg(test)]
     fn process_push_response(
         &self,
         conn: &rusqlite::Connection,
@@ -366,49 +361,91 @@ impl SyncClient {
         deleted_uuids: &std::collections::HashMap<String, Vec<String>>,
         result: &Value,
     ) -> Result<(), String> {
-        // Collect conflict UUIDs
-        let conflict_uuids: HashSet<String> = result
-            .get("conflicts")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c.get("uuid").and_then(|u| u.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let accepted_by_table = result.get("accepted_uuids").and_then(|v| v.as_object());
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ack = super::ack::Ack::parse(changes, result)?;
+        let conflict = self.process_push_response_in_transaction(&tx, changes, deleted_uuids, &ack, None)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        match conflict { Some(message) => Err(message), None => Ok(()) }
+    }
+
+    pub(super) fn process_push_response_in_transaction(
+        &self,
+        conn: &rusqlite::Connection,
+        changes: &Map<String, Value>,
+        deleted_uuids: &HashMap<String, Vec<String>>,
+        ack: &super::ack::Ack,
+        receipt_witness: Option<(&str, &Map<String, Value>)>,
+    ) -> Result<Option<String>, String> {
+        let (current, _, _) = self.collect_pending(conn)?;
+        let current = super::protection::index(&current);
+        let sent = super::protection::index(changes);
+        let mut changed_tasks = super::protection::changed_tasks(conn, &sent, &current)?;
+        let mut conflict = None;
+
+        // A new child may have quarantined the folder during HTTP. Recording
+        // what this server accepted does not authorize applying/purging it.
+        // Check the original owner-verified POST against today's entire row.
+        if let Some((scope, original)) = receipt_witness {
+            for table in super::note_receipts::TABLES {
+                for row in original.get(table).and_then(Value::as_array).into_iter().flatten() {
+                    let Some(uuid) = row["uuid"].as_str() else { continue };
+                    if row["is_deleted"] == true && ack.accepted(table, uuid)
+                        && super::protection::ack_matches(conn, table, row, &current, &changed_tasks)?
+                    {
+                        super::note_receipts::record(conn, scope, table, uuid)?;
+                    }
+                }
+            }
+        }
+
+        // A server-rejected child is still protected even when it did not
+        // change since preparation. Never let an accepted ancestor DELETE
+        // cascade through that unresolved recovery unit (including checkboxes).
+        for table in ["tasks","task_checkboxes","task_links"] {
+            for (&uuid,_) in sent.get(table).into_iter().flat_map(|rows|rows.iter()) {
+                if !ack.accepted(table,uuid) {
+                    if let Some(task) = super::protection::task_uuid(conn,table,uuid)? { changed_tasks.insert(task); }
+                }
+            }
+        }
 
         // Mark synced and purge deleted
-        for (table, rows) in changes {
+        // SQLite notes reference their folder with NO ACTION. Apply safe note
+        // purges first. A partial ACK can never license a parent cascade.
+        for (table, rows) in changes.iter().filter(|(t,_)|t.as_str()!="note_folders")
+            .chain(changes.iter().filter(|(t,_)|t.as_str()=="note_folders")) {
             let rows_arr = match rows.as_array() {
                 Some(a) => a,
                 None => continue,
             };
-            let accepted_for_table: Option<HashSet<String>> = accepted_by_table
-                .and_then(|by_table| by_table.get(table))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                });
-            let requires_explicit_acceptance = matches!(
-                table.as_str(),
-                "finance_plans"
-                    | "finance_items"
-                    | "finance_payments"
-                    | "finance_import_batches"
-                    | "finance_transactions"
-                    | "finance_mapping_rules"
-                    | "finance_transaction_allocations"
-            );
-            let is_accepted = |uuid: &str| -> bool {
-                if let Some(accepted) = &accepted_for_table {
-                    accepted.contains(uuid)
-                } else {
-                    !requires_explicit_acceptance
+            let is_accepted = |uuid: &str| ack.accepted(table,uuid);
+
+            let mut unchanged = HashSet::new();
+            for row in rows_arr {
+                if row["is_deleted"] == true {
+                    if let Some(uuid) = row["uuid"].as_str() {
+                        if table == "note_folders" && is_accepted(uuid) && receipt_witness.is_some() {
+                            continue;
+                        }
+                        let folder_in_use = table=="note_folders" && conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM notes WHERE folder_id=f.id) OR EXISTS(SELECT 1 FROM note_folders WHERE parent_id=f.id) FROM note_folders f WHERE uuid=?1",
+                            [uuid], |r|r.get::<_,bool>(0)).optional().map_err(|e|e.to_string())?.unwrap_or(false);
+                        if folder_in_use || super::protection::pending_dependents(conn,table,uuid)? {
+                            conflict = Some(format!("Sync conflict: {table}/{uuid} still parents pending local content"));
+                            continue;
+                        }
+                    }
                 }
-            };
+                if super::protection::ack_matches(conn, table, row, &current, &changed_tasks)? {
+                    if let Some(uuid) = row["uuid"].as_str() { unchanged.insert(uuid); }
+                }
+                if let Some(uuid) = row["uuid"].as_str() {
+                    if !is_accepted(uuid) {
+                        conflict = Some(format!("Sync conflict: server did not accept {table}/{uuid}; local content remains pending"));
+                    }
+                }
+            }
 
             // Collect (uuid, updated_at) for non-deleted, non-conflicted rows
             let synced: Vec<(String, String)> = rows_arr
@@ -419,7 +456,7 @@ impl SyncClient {
                         .get("is_deleted")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    !is_del && !conflict_uuids.contains(uuid) && is_accepted(uuid)
+                    !is_del && is_accepted(uuid) && unchanged.contains(uuid)
                 })
                 .filter_map(|r| {
                     let uuid = r.get("uuid").and_then(|v| v.as_str())?.to_string();
@@ -437,7 +474,7 @@ impl SyncClient {
             if let Some(del) = deleted_uuids.get(table.as_str()) {
                 let confirmed: Vec<String> = del
                     .iter()
-                    .filter(|u| !conflict_uuids.contains(u.as_str()) && is_accepted(u.as_str()))
+                    .filter(|u| is_accepted(u.as_str()) && unchanged.contains(u.as_str()))
                     .cloned()
                     .collect();
                 if !confirmed.is_empty() {
@@ -447,79 +484,59 @@ impl SyncClient {
             }
         }
 
-        Ok(())
+        Ok(conflict)
     }
 
     // ── Pull ────────────────────────────────────────────────────
 
-    pub async fn pull(
-        &self,
-        db: &Mutex<rusqlite::Connection>,
-        computer_id: &str,
-    ) -> Result<Value, String> {
-        // Phase 1: read last_sync_at (lock held briefly)
-        let last_sync = {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            queries::get_setting(&conn, computer_id, "last_sync_at")
-                .map_err(|e| format!("get last_sync_at: {e}"))?
-        };
-
-        // Phase 2: HTTP pull (no lock held)
-        // Treat empty string as null (server expects null or valid timestamp)
-        let last_sync_value = match &last_sync {
-            Some(s) if s.is_empty() => Value::Null,
-            Some(s) => Value::String(s.clone()),
-            None => Value::Null,
-        };
-        let body = json!({ "last_sync_at": last_sync_value });
-
-        let resp = self
-            .client
-            .post(format!("{}/v1/sync/pull", self.api_url))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("pull request: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("pull failed: HTTP {}", resp.status()));
-        }
-
-        let result: Value = resp.json().await.map_err(|e| format!("pull json: {e}"))?;
-
-        // Phase 3: apply changes and collect pulled names (lock held briefly)
-        let (pulled_names, skipped_counts) = {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            self.apply_pull(&conn, computer_id, &result)?
-        };
-
-        // Build detailed result
-        let total: usize = pulled_names.values().map(|v| v.len()).sum();
-        let pulled: Map<String, Value> = pulled_names
-            .into_iter()
-            .map(|(table, names)| {
-                (
-                    table,
-                    Value::Array(names.into_iter().map(Value::String).collect()),
-                )
-            })
-            .collect();
-
-        let skipped: Map<String, Value> = skipped_counts
-            .into_iter()
-            .map(|(table, count)| (table, Value::Number(count.into())))
-            .collect();
-
-        Ok(json!({ "pulled": pulled, "total": total, "skipped": skipped }))
-    }
-
+    #[cfg(test)]
     fn apply_pull(
         &self,
         conn: &rusqlite::Connection,
         computer_id: &str,
         result: &Value,
     ) -> Result<(HashMap<String, Vec<String>>, HashMap<String, usize>), String> {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let applied = self.apply_pull_in_transaction(&tx, computer_id, result, None)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(applied)
+    }
+
+    pub(super) fn apply_pull_in_transaction(
+        &self,
+        conn: &rusqlite::Connection,
+        computer_id: &str,
+        result: &Value,
+        verified_account: Option<&str>,
+    ) -> Result<(HashMap<String, Vec<String>>, HashMap<String, usize>), String> {
+        if let (Some(account),Some(changes)) = (verified_account,result.get("changes").and_then(Value::as_object)) {
+            for &table in SYNCED_TABLES {
+                for row in changes.get(table).and_then(Value::as_array).into_iter().flatten() {
+                    if row.get("user_id").and_then(Value::as_str).is_some_and(|owner|!owner.is_empty() && owner != account) {
+                        return Err(format!("Sync account conflict in incoming {table}"));
+                    }
+                    if table == "finance_transactions" {
+                        if let (Some(source),Some(fingerprint)) = (row.get("source").and_then(Value::as_str),row.get("source_fingerprint").and_then(Value::as_str)) {
+                            let alias_owner: Option<String> = conn.query_row(
+                                "SELECT user_id FROM finance_transactions WHERE source=?1 AND source_fingerprint=?2",
+                                rusqlite::params![source,fingerprint],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+                            if alias_owner.is_some_and(|owner| !owner.is_empty() && owner != account) {
+                                return Err("Sync account conflict: finance import alias belongs to a different account".into());
+                            }
+                        }
+                    }
+                    if let Some(uuid) = row.get("uuid").and_then(Value::as_str) {
+                        let owner: Option<String> = conn.query_row(&format!("SELECT user_id FROM {table} WHERE uuid=?1"),[uuid],|r|r.get(0))
+                            .optional().map_err(|e|e.to_string())?;
+                        if owner.is_some_and(|owner| !owner.is_empty() && owner != account) {
+                            return Err(format!("Sync account conflict: local {table}/{uuid} belongs to a different account"));
+                        }
+                    }
+                }
+            }
+        }
+        super::protection::preflight_pull(self, conn, result, verified_account)?;
         let mut pulled_names: HashMap<String, Vec<String>> = HashMap::new();
         let mut skipped_counts: HashMap<String, usize> = HashMap::new();
 
@@ -552,13 +569,14 @@ impl SyncClient {
 
                 // Ensure user_id is set on every row (server may not include it)
                 // Read user_id from auth settings
-                let user_id = queries::get_setting(conn, computer_id, "sync_user_id")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                let user_id = match verified_account {
+                    Some(account) => account.to_owned(),
+                    None => queries::get_setting(conn, computer_id, "sync_user_id")
+                        .map_err(|e| e.to_string())?.unwrap_or_default(),
+                };
                 for row in &mut rows_owned {
                     if let Some(obj) = row.as_object_mut() {
-                        if !obj.contains_key("user_id")
+                        if verified_account.is_some() || !obj.contains_key("user_id")
                             || obj.get("user_id").map(|v| v.is_null()).unwrap_or(false)
                         {
                             obj.insert("user_id".to_string(), Value::String(user_id.clone()));
@@ -1111,10 +1129,184 @@ impl SyncClient {
 }
 
 #[cfg(test)]
+#[path = "protected_tests.rs"]
+mod protected_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::run_migrations;
     use serde_json::json;
+
+    #[test]
+    fn sync_transport_rejects_unsafe_configuration_before_sending() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca = temp.path().join("ca.pem");
+        let url = "https://localhost/snippets-api";
+        for invalid in ["http://localhost", "ftp://localhost", "not a URL",
+            "https://user:password@localhost", "https://localhost/?key=secret",
+            "https://localhost/#fragment"] {
+            assert!(SyncClient::new(invalid, "local-test-key", None).is_err(), "{invalid}");
+        }
+        assert!(SyncClient::new(url, "local-test-key", Some("")).is_ok());
+        assert!(SyncClient::new(url, "local-test-key", Some(ca.to_str().unwrap())).is_err());
+        std::fs::write(&ca, "not a certificate").unwrap();
+        assert!(SyncClient::new(url, "local-test-key", Some(ca.to_str().unwrap())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod tls_peer {
+        use super::*;
+        use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest,
+            pkey::{PKey, Private}, rsa::Rsa, ssl::{SslAcceptor, SslMethod},
+            x509::{extension::{BasicConstraints, SubjectAlternativeName}, X509NameBuilder, X509}};
+        use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, time::Duration};
+
+        // Generate short-lived test keys in memory; never trust the fixture globally.
+        fn certificate(issuer: Option<(&X509, &PKey<Private>)>, ip: &str, expired: bool)
+            -> (X509, PKey<Private>) {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", if issuer.is_none() { "Test CA" } else { "Test peer" }).unwrap();
+            let name = name.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            cert.set_serial_number(&BigNum::from_u32(if issuer.is_none() { 1 } else { 2 }).unwrap().to_asn1_integer().unwrap()).unwrap();
+            cert.set_subject_name(&name).unwrap();
+            cert.set_issuer_name(issuer.map_or(name.as_ref(), |(ca, _)| ca.subject_name())).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            let now = chrono::Utc::now().timestamp();
+            cert.set_not_before(&Asn1Time::from_unix(now - 86400).unwrap()).unwrap();
+            cert.set_not_after(&Asn1Time::from_unix(if expired { now - 60 } else { now + 86400 }).unwrap()).unwrap();
+            if let Some((ca, _)) = issuer {
+                let san = SubjectAlternativeName::new().ip(ip)
+                    .build(&cert.x509v3_context(Some(ca), None)).unwrap();
+                cert.append_extension(san).unwrap();
+            } else {
+                cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap()).unwrap();
+            }
+            cert.sign(issuer.map_or(&key, |(_, k)| k), MessageDigest::sha256()).unwrap();
+            (cert.build(), key)
+        }
+
+        // The returned request is empty on a rejected TLS handshake.
+        fn peer(cert: &X509, key: &PKey<Private>, response: String)
+            -> (String, std::thread::JoinHandle<Vec<u8>>) {
+            let mut tls = SslAcceptor::mozilla_intermediate(SslMethod::tls_server()).unwrap();
+            tls.set_private_key(key).unwrap();
+            tls.set_certificate(cert).unwrap();
+            let tls = tls.build();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("https://{}/snippets-api", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock &&
+                            std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                        Err(e) => panic!("test peer did not receive a connection: {e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let Ok(mut tls) = tls.accept(tcp) else { return Vec::new() };
+                let mut reader = BufReader::new(&mut tls);
+                let mut request = Vec::new();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = len.trim().parse::<usize>().unwrap();
+                    }
+                    request.extend(line.bytes());
+                }
+                let mut payload = vec![0; size];
+                reader.read_exact(&mut payload).unwrap();
+                request.extend(payload);
+                tls.write_all(response.as_bytes()).unwrap();
+                request
+            });
+            (url, handle)
+        }
+
+        #[tokio::test]
+        async fn push_delivers_only_over_verified_tls_and_keeps_failed_edits() {
+            let dir = tempfile::tempdir().unwrap();
+            let ca_path = dir.path().join("root.pem");
+            let (ca, ca_key) = certificate(None, "", false);
+            std::fs::write(&ca_path, ca.to_pem().unwrap()).unwrap();
+            for (ip, expired, trust_ca, accepted) in [
+                ("127.0.0.1", false, false, false), ("127.0.0.1", true, true, false),
+                ("127.0.0.2", false, true, false), ("127.0.0.1", false, true, true),
+            ] {
+                let (leaf, key) = certificate(Some((&ca, &ca_key)), ip, expired);
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                run_migrations(&conn).unwrap();
+                for table in SYNCED_TABLES {
+                    conn.execute(&format!("UPDATE {table} SET sync_status='synced'"),[]).unwrap();
+                }
+                let folder = queries::create_note_folder(&conn, "Test", 0, None).unwrap();
+                let note = queries::create_note(&conn, folder.id.unwrap(), "TLS test", "local-only-text").unwrap();
+                let body = json!({"status":"ok","accepted":2,"accepted_uuids":{"notes":[note.uuid],"note_folders":[folder.uuid]},"rejected_uuids":{},"conflicts":[]}).to_string();
+                let (url, seen) = peer(&leaf, &key, format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()));
+                let client = SyncClient::new(&url, "local-test-key", if trust_ca { ca_path.to_str() } else { Some("") }).unwrap();
+                let db = Mutex::new(conn);
+                assert_eq!(client.push(&db, "test").await.is_ok(), accepted);
+                let request = String::from_utf8(seen.join().unwrap()).unwrap();
+                if accepted {
+                    assert!(request.starts_with("POST /snippets-api/v1/sync/push "));
+                    assert!(request.to_lowercase().contains("authorization: bearer local-test-key"));
+                    assert!(request.contains("local-only-text"));
+                } else { assert!(request.is_empty()); }
+                let (content, status): (String, String) = db.lock().unwrap().query_row(
+                    "SELECT content, sync_status FROM notes WHERE uuid=?1", [&note.uuid],
+                    |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+                assert_eq!(content, "local-only-text");
+                assert_eq!(status, if accepted { "synced" } else { "pending" });
+            }
+        }
+
+        #[tokio::test]
+        async fn identity_requires_successful_authenticated_response() {
+            let dir = tempfile::tempdir().unwrap();
+            let ca_path = dir.path().join("root.pem");
+            let (ca, ca_key) = certificate(None, "", false);
+            let (leaf, key) = certificate(Some((&ca, &ca_key)), "127.0.0.1", false);
+            std::fs::write(&ca_path, ca.to_pem().unwrap()).unwrap();
+            for (status, body, expected) in [
+                ("200 OK", r#"{"user_id":"test-account"}"#, Some("test-account")),
+                ("403 Forbidden", r#"{"user_id":"rejected"}"#, None),
+                ("200 OK", r#"{"user_id":" "}"#, None),
+            ] {
+                let (url, seen) = peer(&leaf, &key, format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+                let client = SyncClient::new(&url, "local-test-key", ca_path.to_str()).unwrap();
+                assert_eq!(client.account_id().await.ok().as_deref(), expected);
+                let request = String::from_utf8(seen.join().unwrap()).unwrap();
+                assert!(request.starts_with("GET /snippets-api/v1/auth/me "));
+                assert!(request.to_lowercase().contains("authorization: bearer local-test-key"));
+            }
+        }
+
+        #[tokio::test]
+        async fn redirect_is_not_contacted() {
+            let target = TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let (ca, ca_key) = certificate(None, "", false);
+            let (leaf, key) = certificate(Some((&ca, &ca_key)), "127.0.0.1", false);
+            let dir = tempfile::tempdir().unwrap();
+            let ca_path = dir.path().join("ca.pem");
+            std::fs::write(&ca_path, ca.to_pem().unwrap()).unwrap();
+            let (base, seen) = peer(&leaf, &key, format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: https://{}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.local_addr().unwrap()));
+            let c = SyncClient::new(&base, "local-test-key", ca_path.to_str()).unwrap();
+            let response = c.client.post(base).bearer_auth("local-test-key").body("local-only-text")
+                .timeout(Duration::from_secs(3)).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 307);
+            assert!(!seen.join().unwrap().is_empty());
+            assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
 
     #[test]
     fn extract_display_name_truncates_cyrillic_without_panic() {
@@ -1176,7 +1368,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
 
-        let client = SyncClient::new("http://localhost", "test-key", None).unwrap();
+        let client = SyncClient::new("https://localhost", "test-key", None).unwrap();
         let result = json!({
             "changes": {
                 "task_checkboxes": [
@@ -1291,7 +1483,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
 
-        let client = SyncClient::new("http://localhost", "test-key", None).unwrap();
+        let client = SyncClient::new("https://localhost", "test-key", None).unwrap();
         let result = json!({
             "changes": {
                 "finance_items": [

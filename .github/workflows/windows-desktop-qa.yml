@@ -1,0 +1,57 @@
+name: Windows desktop QA (no release)
+
+on:
+  push:
+    branches: [qa/windows-desktop-smoke]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  disposable-profile:
+    if: github.ref == 'refs/heads/qa/windows-desktop-smoke'
+    runs-on: windows-2022
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build unpackaged QA executable (no signing, installer or upload)
+        working-directory: desktop-rust/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('whisper-server','llama-server')) {
+            $file = Join-Path (Resolve-Path binaries) "$name-x86_64-pc-windows-msvc.exe"
+            # Assembly-only fixtures. Neither sidecar is run by this test.
+            $handle = [System.IO.File]::Open($file, 'CreateNew', 'Write')
+            $handle.Dispose()
+          }
+          cargo build --locked --features tauri/custom-protocol --bin keyboard-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows named pipe and first permitted note
+        working-directory: desktop-rust/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($case in @('mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop','mcp_first_note_read_through_desktop_runtime')) {
+            $lines = cargo test --locked --lib "agent::ipc_tests::$case" -- --exact
+            $result = $LASTEXITCODE
+            $lines | Write-Output
+            if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) { throw "Required Windows test did not pass: $case" }
+          }
+      - name: Compare, reject stale text, accept, restart and restore in WebView2
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.56.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python desktop-rust/scripts/windows_conflict_smoke.py

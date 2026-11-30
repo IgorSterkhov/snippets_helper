@@ -2055,6 +2055,12 @@ async def run_tests():
             "document.querySelector('#panel-shortcuts .snippet-pinned-chip-icon')?.textContent.trim()"
         )
         assert chip_icon == '📌', f'pinned chip icon: {chip_icon!r}'
+        pin_guarded = await cdp.eval("""(() => {
+          const call = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(entry => entry.command === 'set_shortcut_pinned');
+          return !!call?.args?.expectedRevision;
+        })()""")
+        assert pin_guarded is True, 'Snippet UI pin omitted expectedRevision'
         await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent === 'Edit').click()")
         await wait_until(cdp, "!!document.querySelector('.modal-overlay .modal-body input[type=\"text\"]')", timeout=3)
         await cdp.eval("""(() => {
@@ -2134,6 +2140,7 @@ async def run_tests():
         assert telegraph_url.startswith('https://telegra.ph/'), telegraph_url
         commands = await cdp.eval("window.__mockCommandLog.map(x => x.command)")
         assert 'publish_telegraph_page' in commands, f'commands: {commands!r}'
+        assert await cdp.eval("window.__mockCommandLog.findLast(x=>x.command==='publish_telegraph_page').payload.publicationGuard === 'mock-record-proof'")
         await cdp.eval("window.__mockFailTelegraphPublish = true")
         await cdp.eval(
             "[...document.querySelectorAll('.share-link-telegraph-actions button')]"
@@ -2209,6 +2216,12 @@ async def run_tests():
             .map(n => n.title);
         })()""")
         assert order == ['Pinned note B', 'Pinned note A'], f'stored order: {order!r}'
+        guarded = await cdp.eval("""(() => {
+          const call = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(entry => entry.command === 'reorder_pinned_notes');
+          return call?.args?.expectedRevisions?.length === 2;
+        })()""")
+        assert guarded is True, 'Notes UI reorder omitted the paired expected revisions'
     await check('T14c Notes pinned chips drag reorder', t14c_notes_pinned_chip_drag_reorder)
 
     # ── T14e: Notes share link modal ───────────────────────
@@ -2283,6 +2296,7 @@ async def run_tests():
         assert 'trigger_sync' in commands, f'commands: {commands!r}'
         assert 'create_share_link' in commands, f'commands: {commands!r}'
         assert commands.index('update_note') < commands.index('trigger_sync') < commands.index('create_share_link'), commands
+        assert await cdp.eval("window.__mockCommandLog.findLast(x=>x.command==='create_share_link').payload.publicationGuard === 'mock-record-proof'")
         saved_content = await cdp.eval(
             "JSON.parse(localStorage.getItem('mock.notes') || '[]')"
             ".find(n => n.title === 'Share sync source edited')?.content || ''"
@@ -2454,6 +2468,21 @@ async def run_tests():
         finally:
             await cdp.eval("delete window.__mockTriggerSync")
     await check('T14j Shared-note sync failure keeps local Save', t14j_shared_note_sync_failure_keeps_local_save)
+
+    async def t14j_paused_public_note():
+        await create_note_for_save_sync('Paused shared note', shared=True)
+        await open_note_for_save_sync('Paused shared note')
+        await edit_open_note('Paused shared note edited','Kept on this device')
+        await cdp.eval("""window.__mockTriggerSync = args => {
+          if(args?.itemType==='note' && args.itemUuid) throw Error('Sync paused for this record.');
+          return {paused:1,push:{total:0},pull:{total:0}};
+        }""")
+        try:
+            await click_note_save()
+            await wait_until(cdp, "document.body.innerText.includes('public link is unchanged')", timeout=3)
+        finally:
+            await cdp.eval("delete window.__mockTriggerSync")
+    await check('T14j.2 Shared held note does not claim the public link was updated', t14j_paused_public_note)
 
     # ── T14k: Local note write failure never starts sync ──
     async def t14k_note_write_failure_never_starts_sync():
@@ -4007,7 +4036,7 @@ async def run_tests():
         await cdp.eval("""
           var overlayTop = [...document.querySelectorAll('.modal-overlay')].at(-1);
           [...overlayTop.querySelectorAll('.modal-actions button')]
-            .find(btn => btn.textContent.trim() === 'Restore')
+            .find(btn => btn.textContent.trim() === 'Restore new copy')
             .click();
         """)
         await wait_until(
@@ -6978,6 +7007,4016 @@ async def run_tests():
         })()""")
         await wait_until(cdp, "document.body.innerText.includes('container search command')", timeout=5)
     await check('T29 Micro Launchpad', t29_micro_launchpad_shell_settings_search_actions)
+
+    async def t30_content_snapshot_contract():
+        # Earlier smoke cases install arbitrary IDs directly. Start this
+        # contract fixture with consistent native-like ID sequences.
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\\\"notes\\\"]')", timeout=5)
+        result = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {title:'Contract task'});
+          if (task.snapshots?.length !== 1 || task.snapshots[0].model.title !== 'Contract task') return {error:'create omitted committed snapshot'};
+          const initial = await call('get_content_snapshot', {kind:'task', id:task.id});
+          if (!initial?.record?.revision || initial.model.title !== 'Contract task') return {error:'missing paired snapshot'};
+          await window.__mockSetTrustedWrites(true);
+          try {
+            let missing = false;
+            try { await call('update_task', {id:task.id,title:'unguarded'}); } catch (e) { missing = e.code === 'conflict'; }
+            const created = await call('create_task_checkbox', {taskId:task.id,parentId:null,text:'child',expectedRevision:initial.record.revision});
+            const after = created.snapshots[0];
+            let stale = false;
+            try { await call('update_task', {id:task.id,title:'stale',expectedRevision:initial.record.revision}); } catch(e) { stale = e.code === 'conflict'; }
+            const child = await call('get_content_snapshot', {kind:'checkbox',id:created.id});
+            return {missing,stale,changed:after.record.revision !== initial.record.revision,
+              title:after.model.title,child:after.checkboxes[0].text,
+              parent:child.task.record.revision === after.record.revision,
+              profile:child.profile_id === initial.profile_id};
+          } finally { await window.__mockSetTrustedWrites(false); }
+        })()""", await_promise=True)
+        assert result == {'missing':True,'stale':True,'changed':True,'title':'Contract task','child':'child','parent':True,'profile':True}, result
+    await check('T30 Content snapshot contracts', t30_content_snapshot_contract)
+
+    # ── T31: Notes/Snippets retain original guarded editor baselines ──
+    async def t31_notes_snippets_guarded_editor_baselines():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\\\"notes\\\"]')", timeout=5)
+        result = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {folderId:1,title:'list title',content:'list body'});
+          const snippet = await call('create_shortcut', {name:'list snippet',value:'list value',description:'',links:'[]',obsidianNote:'kept.md'});
+          const noteBase = await call('get_content_snapshot', {kind:'note',id:note.id});
+          const snippetBase = await call('get_content_snapshot', {kind:'snippet',id:snippet.id});
+          await window.__mockSetTrustedWrites(true);
+          try {
+            // Load a stale note row, then mutate it outside this UI before
+            // opening. The editor must fetch one paired native snapshot.
+            document.querySelector('.tab-btn[data-tab-id="notes"]').click();
+            await new Promise(resolve => setTimeout(resolve, 60));
+            [...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim()==='Inbox')?.click();
+            await new Promise(resolve => setTimeout(resolve, 60));
+            await call('update_note', {id:note.id,title:'agent note',content:'agent body',isPinned:false,expectedRevision:noteBase.record.revision});
+            [...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim()==='list title')?.click();
+            await new Promise(resolve => setTimeout(resolve, 60));
+            [...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim()==='Edit')?.click();
+            await new Promise(resolve => setTimeout(resolve, 30));
+            const noteTitle = document.querySelector('#panel-notes .note-title-input');
+            const noteText = document.querySelector('#panel-notes .note-content-input');
+            noteTitle.value='human note'; noteTitle.dispatchEvent(new Event('input',{bubbles:true}));
+            noteText.value='human draft'; noteText.dispatchEvent(new Event('input',{bubbles:true}));
+            window.dispatchEvent(new CustomEvent('agent:content-changed',{detail:{kind:'note',uuid:note.uuid}}));
+            const noteStillDirty = noteText.value === 'human draft';
+            [...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim()==='Save')?.click();
+            await new Promise(resolve => setTimeout(resolve, 100));
+            const savedNote = JSON.parse(localStorage.getItem('mock.notes')||'[]').find(x=>x.id===note.id);
+
+            document.querySelector('.tab-btn[data-tab-id="shortcuts"]').click();
+            await new Promise(resolve => setTimeout(resolve, 80));
+            const snippetExternalBase = await call('get_content_snapshot', {kind:'snippet',id:snippet.id});
+            await call('update_shortcut', {id:snippet.id,name:'agent snippet',value:'agent value',description:'',links:'[]',obsidianNote:'kept.md',expectedRevision:snippetExternalBase.record.revision});
+            [...document.querySelectorAll('#panel-shortcuts .shortcut-list-name')].find(x => x.textContent.trim()==='list snippet')?.click();
+            await new Promise(resolve => setTimeout(resolve, 30));
+            [...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim()==='Edit')?.click();
+            await new Promise(resolve => setTimeout(resolve, 30));
+            const name = document.querySelector('.modal-overlay input[placeholder="Name"]');
+            const value = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+            name.value='human snippet'; name.dispatchEvent(new Event('input',{bubbles:true}));
+            value.value='snippet draft'; value.dispatchEvent(new Event('input',{bubbles:true}));
+            window.dispatchEvent(new CustomEvent('snippets:sync-complete'));
+            const draftRaw = JSON.parse(localStorage.getItem('snippet_editor_draft_edit_v1_'+snippet.uuid)||'null');
+            const draftHasBase = !!(draftRaw?.baseline?.revision && draftRaw?.baseline?.uuid === snippet.uuid && draftRaw?.baseline?.profileId);
+            [...document.querySelectorAll('.modal-overlay .modal-actions button')].find(x => x.textContent.trim()==='Confirm')?.click();
+            await new Promise(resolve => setTimeout(resolve, 100));
+            const savedSnippet = JSON.parse(localStorage.getItem('mock.shortcuts')||'[]').find(x=>x.id===snippet.id);
+            return {noteStillDirty,savedNote:savedNote?.title,savedSnippet:savedSnippet?.name,obsidian:savedSnippet?.obsidian_note,draftHasBase,modalOpen:!!document.querySelector('.modal-overlay')};
+          } finally { await window.__mockSetTrustedWrites(false); }
+        })()""", await_promise=True)
+        assert result == {'noteStillDirty':True,'savedNote':'human note','savedSnippet':'human snippet','obsidian':'kept.md','draftHasBase':True,'modalOpen':False}, result
+    await check('T31 Notes/Snippets guarded editor baselines', t31_notes_snippets_guarded_editor_baselines)
+
+    # ── T32: guarded multi-record + Obsidian mock outcomes ──
+    async def t32_guarded_order_and_obsidian_outcomes():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        result = await cdp.eval("""(async () => {
+          const call=window.__TAURI__.core.invoke;
+          const a=await call('create_shortcut',{name:'guard-a',value:'a',description:'',links:'[]',obsidianNote:''});
+          const b=await call('create_shortcut',{name:'guard-b',value:'b',description:'',links:'[]',obsidianNote:''});
+          const sa=await call('get_content_snapshot',{kind:'snippet',id:a.id});
+          const sb=await call('get_content_snapshot',{kind:'snippet',id:b.id});
+          await window.__mockSetTrustedWrites(true);
+          window.__mockContentGuardLog=[];
+          try {
+            await call('set_shortcut_pinned',{id:a.id,isPinned:true,expectedRevision:sa.record.revision});
+            const pa=await call('get_content_snapshot',{kind:'snippet',id:a.id});
+            await call('set_shortcut_pinned',{id:b.id,isPinned:true,expectedRevision:sb.record.revision});
+            const pb=await call('get_content_snapshot',{kind:'snippet',id:b.id});
+            await call('reorder_pinned_shortcuts',{ids:[b.id,a.id],expectedRevisions:[{id:b.id,revision:pb.record.revision},{id:a.id,revision:pa.record.revision}]});
+            window.__mockObsidianCreateMode='success';
+            const before=await call('get_content_snapshot',{kind:'snippet',id:a.id});
+            const created=await call('create_obsidian_note',{snippetId:a.id,vault:'Vault',folder:'Docs',filename:'guard',expectedRevision:before.record.revision});
+            const after=await call('get_content_snapshot',{kind:'snippet',id:a.id});
+            window.__mockObsidianCreateMode='partial-link-failure';
+            let partial=''; try { await call('create_obsidian_note',{snippetId:a.id,vault:'Vault',folder:'Docs',filename:'partial',expectedRevision:after.record.revision}); } catch(e) { partial=String(e.message||e); }
+            const guarded=window.__mockContentGuardLog.every(x => !['set_shortcut_pinned','reorder_pinned_shortcuts','create_obsidian_note'].includes(x.command) || (x.command==='reorder_pinned_shortcuts' ? x.args.expectedRevisions?.length===2 : !!x.args.expectedRevision));
+            return {guarded,path:created.path,snapshot:created.snapshots?.[0]?.record?.revision===after.record.revision,partial:partial.includes('file exported')};
+          } finally { delete window.__mockObsidianCreateMode; await window.__mockSetTrustedWrites(false); }
+        })()""", await_promise=True)
+        assert result == {'guarded':True,'path':'Vault/Docs/guard.md','snapshot':True,'partial':True}, result
+    await check('T32 Guarded reorder and Obsidian mock outcomes', t32_guarded_order_and_obsidian_outcomes)
+
+    # ── T33: pending editor writes retain newer text ──
+    async def t33_pending_editor_write_retains_newer_text():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\\\"shortcuts\\\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-shortcuts button[title=\\\"Add shortcut\\\"]')", timeout=5)
+        result = await cdp.eval("""(async () => {
+          document.querySelector('#panel-shortcuts button[title="Add shortcut"]').click();
+          await new Promise(r=>setTimeout(r,30));
+          const name=document.querySelector('.modal-overlay input[placeholder="Name"]');
+          const value=document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          name.value='pending'; name.dispatchEvent(new Event('input',{bubbles:true}));
+          value.value='committed'; value.dispatchEvent(new Event('input',{bubbles:true}));
+          window.__mockContentDelayMs=100;
+          [...document.querySelectorAll('.modal-overlay .modal-actions button')].find(x=>x.textContent.trim()==='Confirm').click();
+          await new Promise(r=>setTimeout(r,20));
+          value.value='typed while save waits'; value.dispatchEvent(new Event('input',{bubbles:true}));
+          await new Promise(r=>setTimeout(r,140));
+          delete window.__mockContentDelayMs;
+          const stored=JSON.parse(localStorage.getItem('mock.shortcuts')||'[]').find(x=>x.name==='pending');
+          const pendingState = {
+            open: !!document.querySelector('.modal-overlay'),
+            value: document.querySelector('.modal-overlay textarea[placeholder^="Value"]')?.value,
+            stored: stored?.value,
+            newDraft: !!localStorage.getItem('snippet_editor_draft_new_v1'),
+            editDraft: !!localStorage.getItem('snippet_editor_draft_edit_v1_' + stored?.uuid),
+          };
+          [...document.querySelectorAll('.modal-overlay .modal-actions button')]
+            .find(x=>x.textContent.trim()==='Confirm').click();
+          await new Promise(r=>setTimeout(r,80));
+          const matches=JSON.parse(localStorage.getItem('mock.shortcuts')||'[]').filter(x=>x.name==='pending');
+          return {
+            pendingState,
+            finalCount: matches.length,
+            finalValue: matches[0]?.value,
+            finalOpen: !!document.querySelector('.modal-overlay'),
+            newDraft: !!localStorage.getItem('snippet_editor_draft_new_v1'),
+            editDraft: !!localStorage.getItem('snippet_editor_draft_edit_v1_' + stored?.uuid),
+          };
+        })()""", await_promise=True)
+        assert result == {
+            'pendingState': {
+                'open': True,
+                'value': 'typed while save waits',
+                'stored': 'committed',
+                'newDraft': False,
+                'editDraft': True,
+            },
+            'finalCount': 1,
+            'finalValue': 'typed while save waits',
+            'finalOpen': False,
+            'newDraft': False,
+            'editDraft': False,
+        }, result
+    await check('T33 Pending snippet create becomes one updatable record', t33_pending_editor_write_retains_newer_text)
+
+    # ── T34: restart keeps a same-profile draft's original revision ──
+    async def t34_restart_stale_draft_keeps_original_revision():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const snippet = await call('create_shortcut', {
+            name: 'restart', value: 'old', description: '', links: '[]', obsidianNote: ''
+          });
+          const base = await call('get_content_snapshot', { kind: 'snippet', id: snippet.id });
+          localStorage.setItem('snippet_editor_draft_edit_v1_' + snippet.id, JSON.stringify({
+            snapshot: { name: 'restart', value: 'draft', description: '', links: [] },
+            baseline: {
+              kind: 'snippet', id: snippet.id, uuid: snippet.uuid,
+              revision: base.record.revision, profileId: base.profile_id
+            },
+            originalSnapshot: base
+          }));
+          await call('update_shortcut', {
+            id: snippet.id, name: 'restart', value: 'agent', description: '',
+            links: '[]', obsidianNote: '', expectedRevision: base.record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { id: snippet.id, uuid: snippet.uuid, originalRevision: base.record.revision };
+        })()""", await_promise=True)
+
+        # A real frontend restart must discover the persisted draft again.
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'restart')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'restart').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-shortcuts button')].some(x => x.textContent.trim() === 'Edit')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.modal-actions button')].some(x => x.textContent.trim() === 'Restore')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Restore').click()")
+        await wait_until(cdp, "document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')?.value === 'draft'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Confirm').click()")
+        await asyncio.sleep(0.25)
+
+        result = await cdp.eval("""(() => {
+          const draft = JSON.parse(localStorage.getItem('snippet_editor_draft_edit_v1_' + %d) || 'null');
+          return {
+            editorValue: document.querySelector('.modal-overlay textarea[placeholder^="Value"]')?.value,
+            modalOpen: !!document.querySelector('.modal-overlay'),
+            modalError: document.querySelector('.modal-error')?.textContent || '',
+            draftValue: draft?.snapshot?.value,
+            draftRevision: draft?.baseline?.revision,
+            lastGuard: window.__mockContentGuardLog?.at(-1) || null
+          };
+        })()""" % fixture['id'])
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+        assert result == {
+            'editorValue': 'draft',
+            'modalOpen': True,
+            'modalError': 'Error: Record changed or editor has no original revision',
+            'draftValue': 'draft',
+            'draftRevision': fixture['originalRevision'],
+            'lastGuard': {
+                'command': 'update_shortcut',
+                'args': {
+                    'id': fixture['id'],
+                    'name': 'restart',
+                    'value': 'draft',
+                    'description': '',
+                    'links': '[]',
+                    'obsidianNote': '',
+                    'expectedRevision': fixture['originalRevision'],
+                },
+            },
+        }, result
+    await check('T34 Restart stale draft keeps original revision', t34_restart_stale_draft_keeps_original_revision)
+
+    # ── T35: Notes restart also keeps the draft's original revision ──
+    async def t35_note_restart_stale_draft_keeps_original_revision():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'restart note', content: 'old note body'
+          });
+          const base = await call('get_content_snapshot', { kind: 'note', id: note.id });
+          localStorage.setItem('note_editor_draft_edit_v1_' + note.uuid, JSON.stringify({
+            snapshot: { title: 'restart note', content: 'local note draft', is_pinned: false },
+            baseline: {
+              kind: 'note', id: note.id, uuid: note.uuid,
+              revision: base.record.revision, profileId: base.profile_id
+            },
+            originalSnapshot: base
+          }));
+          await call('update_note', {
+            id: note.id, title: 'restart note', content: 'agent note body',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { id: note.id, uuid: note.uuid, originalRevision: base.record.revision };
+        })()""", await_promise=True)
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'restart note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'restart note').click()")
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-preview')?.textContent.includes('local note draft')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-content-input')?.value === 'local note draft'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Save').click()")
+        await asyncio.sleep(0.25)
+
+        result = await cdp.eval("""(() => {
+          const notes = JSON.parse(localStorage.getItem('mock.notes') || '[]');
+          const stored = notes.find(note => Number(note.id) === %d);
+          const draft = JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_%s') || 'null');
+          return {
+            storedContent: stored?.content,
+            editorContent: document.querySelector('#panel-notes .note-content-input')?.value,
+            draftContent: draft?.snapshot?.content,
+            draftRevision: draft?.baseline?.revision,
+            editorOpen: !!document.querySelector('#panel-notes .note-title-input')
+          };
+        })()""" % (fixture['id'], fixture['uuid']))
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+        assert result == {
+            'storedContent': 'agent note body',
+            'editorContent': 'local note draft',
+            'draftContent': 'local note draft',
+            'draftRevision': fixture['originalRevision'],
+            'editorOpen': True,
+        }, result
+    await check('T35 Note restart stale draft keeps original revision', t35_note_restart_stale_draft_keeps_original_revision)
+
+    # ── T36: unverifiable Snippet drafts recover only as a new copy ──
+    async def t36_snippet_mismatched_profile_recovers_as_new_copy():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const snippet = await call('create_shortcut', {
+            name: 'profile original', value: 'current safe value', description: '',
+            links: '[]', obsidianNote: ''
+          });
+          const base = await call('get_content_snapshot', { kind: 'snippet', id: snippet.id });
+          localStorage.setItem('snippet_editor_draft_edit_v1_' + snippet.uuid, JSON.stringify({
+            snapshot: {
+              name: 'profile recovered',
+              value: '<img src=x onerror="window.__draftMarkupExecuted=true">draft value',
+              description: '', links: []
+            },
+            baseline: {
+              kind: 'snippet', id: snippet.id, uuid: snippet.uuid,
+              revision: base.record.revision, profileId: 'another-profile'
+            },
+            originalSnapshot: base
+          }));
+          return { id: snippet.id, uuid: snippet.uuid };
+        })()""", await_promise=True)
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'profile original')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'profile original').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-shortcuts button')].some(x => x.textContent.trim() === 'Edit')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        recovery = await cdp.eval("""(() => ({
+          text: document.querySelector('.modal-body')?.textContent || '',
+          buttons: [...document.querySelectorAll('.modal-actions button')].map(x => x.textContent.trim()),
+          markupExecuted: !!window.__draftMarkupExecuted,
+          draftStillStored: !!localStorage.getItem('snippet_editor_draft_edit_v1_' + %s)
+        }))()""" % json.dumps(fixture['uuid']))
+        assert recovery['buttons'] == ['Open current', 'Discard draft', 'Recover as new copy'], recovery
+        assert 'current safe value' in recovery['text'] and 'draft value' in recovery['text'], recovery
+        assert recovery['markupExecuted'] is False and recovery['draftStillStored'] is True, recovery
+
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Recover as new copy').click()")
+        await wait_until(cdp, "document.querySelector('.modal-overlay input[placeholder=\"Name\"]')?.value === 'profile recovered'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Confirm').click()")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const rows = JSON.parse(localStorage.getItem('mock.shortcuts') || '[]');
+          return {
+            original: rows.find(x => Number(x.id) === %d)?.value,
+            recoveredCount: rows.filter(x => x.name === 'profile recovered').length,
+            recoveredValue: rows.find(x => x.name === 'profile recovered')?.value,
+            oldDraft: !!localStorage.getItem('snippet_editor_draft_edit_v1_' + %s)
+          };
+        })()""" % (fixture['id'], json.dumps(fixture['uuid'])))
+        assert result == {
+            'original': 'current safe value',
+            'recoveredCount': 1,
+            'recoveredValue': '<img src=x onerror="window.__draftMarkupExecuted=true">draft value',
+            'oldDraft': False,
+        }, result
+    await check('T36 Mismatched Snippet draft recovers as new copy', t36_snippet_mismatched_profile_recovers_as_new_copy)
+
+    # ── T37: unverifiable Note drafts recover only as a new copy ──
+    async def t37_note_legacy_draft_recovers_as_new_copy():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'legacy original', content: 'current note value'
+          });
+          localStorage.setItem('note_editor_draft_edit_v1_' + note.uuid, JSON.stringify({
+            snapshot: { title: 'legacy recovered', content: 'legacy local draft', is_pinned: false }
+          }));
+          return { id: note.id, uuid: note.uuid };
+        })()""", await_promise=True)
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'legacy original')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'legacy original').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        recovery = await cdp.eval("""(() => ({
+          text: document.querySelector('.modal-body')?.textContent || '',
+          buttons: [...document.querySelectorAll('.modal-actions button')].map(x => x.textContent.trim()),
+          stored: !!localStorage.getItem('note_editor_draft_edit_v1_' + %s)
+        }))()""" % json.dumps(fixture['uuid']))
+        assert recovery['buttons'] == ['Open current', 'Discard draft', 'Recover as new copy'], recovery
+        assert 'current note value' in recovery['text'] and 'legacy local draft' in recovery['text'], recovery
+        assert recovery['stored'] is True, recovery
+
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Recover as new copy').click()")
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-preview')?.textContent.includes('legacy local draft')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Save').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'legacy recovered')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const rows = JSON.parse(localStorage.getItem('mock.notes') || '[]');
+          return {
+            original: rows.find(x => Number(x.id) === %d)?.content,
+            recoveredCount: rows.filter(x => x.title === 'legacy recovered').length,
+            recoveredValue: rows.find(x => x.title === 'legacy recovered')?.content,
+            oldDraft: !!localStorage.getItem('note_editor_draft_edit_v1_' + %s)
+          };
+        })()""" % (fixture['id'], json.dumps(fixture['uuid'])))
+        assert result == {
+            'original': 'current note value',
+            'recoveredCount': 1,
+            'recoveredValue': 'legacy local draft',
+            'oldDraft': False,
+        }, result
+    await check('T37 Legacy Note draft recovers as new copy', t37_note_legacy_draft_recovers_as_new_copy)
+
+    # ── T38: Notes retain typing during Save, share-save, and create ──
+    async def t38_notes_pending_writes_retain_later_text():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        result = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+          const clickText = (selector, text) => {
+            const button = [...document.querySelectorAll(selector)]
+              .find(node => node.textContent.trim() === text);
+            if (!button) throw new Error(`Missing ${text} in ${selector}`);
+            button.click();
+          };
+          const editNote = async title => {
+            const card = [...document.querySelectorAll('#panel-notes .note-card-title')]
+              .find(node => node.textContent.trim() === title);
+            if (!card) throw new Error(`Missing note ${title}`);
+            card.click();
+            let edit = null;
+            for (let i = 0; i < 50 && !edit; i++) {
+              edit = [...document.querySelectorAll('#panel-notes .note-toolbar button')]
+                .find(node => node.textContent.trim() === 'Edit');
+              if (!edit) await wait(20);
+            }
+            if (edit) edit.click();
+            for (let i = 0; i < 50 && !document.querySelector('#panel-notes .note-content-input'); i++) {
+              await wait(20);
+            }
+            if (!document.querySelector('#panel-notes .note-content-input')) {
+              throw new Error(`Editor did not open for ${title}`);
+            }
+          };
+          const typeContent = value => {
+            const input = document.querySelector('#panel-notes .note-content-input');
+            input.value = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            return input;
+          };
+          const storedByTitle = title => JSON.parse(localStorage.getItem('mock.notes') || '[]')
+            .find(note => note.title === title);
+
+          const normal = await call('create_note', {
+            folderId: 1, title: 'pending normal', content: 'normal base'
+          });
+          const share = await call('create_note', {
+            folderId: 1, title: 'pending share', content: 'share base'
+          });
+          document.querySelector('.tab-btn[data-tab-id="notes"]').click();
+          for (let i = 0; i < 50 && ![...document.querySelectorAll('#panel-notes .note-card-title')]
+            .some(node => node.textContent.trim() === 'pending normal'); i++) await wait(20);
+
+          await editNote('pending normal');
+          typeContent('normal committed');
+          window.__mockContentDelayMs = 100;
+          clickText('#panel-notes .note-actions button', 'Save');
+          await wait(20);
+          const normalNode = typeContent('normal later');
+          normalNode.focus();
+          normalNode.setSelectionRange(4, 4);
+          await wait(140);
+          delete window.__mockContentDelayMs;
+          const normalPending = {
+            stored: storedByTitle('pending normal')?.content,
+            editor: document.querySelector('#panel-notes .note-content-input')?.value,
+            draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + normal.uuid) || 'null')?.snapshot?.content,
+          };
+          clickText('#panel-notes .note-actions button', 'Save');
+          await wait(90);
+          const normalFinal = {
+            count: JSON.parse(localStorage.getItem('mock.notes') || '[]').filter(note => note.id === normal.id).length,
+            stored: storedByTitle('pending normal')?.content,
+          };
+
+          await editNote('pending share');
+          typeContent('share committed');
+          clickText('#panel-notes .note-toolbar button', '🔗');
+          await wait(30);
+          window.__mockContentDelayMs = 100;
+          clickText('.share-link-actions button', 'Create link');
+          await wait(20);
+          typeContent('share later');
+          await wait(160);
+          delete window.__mockContentDelayMs;
+          const sharePending = {
+            stored: storedByTitle('pending share')?.content,
+            editor: document.querySelector('#panel-notes .note-content-input')?.value,
+            draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + share.uuid) || 'null')?.snapshot?.content,
+          };
+          clickText('#panel-notes .note-actions button', 'Save');
+          await wait(90);
+          const shareFinal = storedByTitle('pending share')?.content;
+
+          clickText('#panel-notes .notes-panel-header button', '+ New Note');
+          await wait(20);
+          const title = document.querySelector('#panel-notes .note-title-input');
+          title.value = 'pending create';
+          title.dispatchEvent(new Event('input', { bubbles: true }));
+          typeContent('create committed');
+          window.__mockContentDelayMs = 100;
+          clickText('#panel-notes .note-actions button', 'Save');
+          await wait(20);
+          typeContent('create later');
+          await wait(140);
+          delete window.__mockContentDelayMs;
+          const created = storedByTitle('pending create');
+          const createPending = {
+            stored: created?.content,
+            editor: document.querySelector('#panel-notes .note-content-input')?.value,
+            newDraft: !!localStorage.getItem('note_editor_draft_new_v1'),
+            editDraft: !!localStorage.getItem('note_editor_draft_edit_v1_' + created?.uuid),
+          };
+          clickText('#panel-notes .note-actions button', 'Save');
+          await wait(90);
+          const createRows = JSON.parse(localStorage.getItem('mock.notes') || '[]')
+            .filter(note => note.title === 'pending create');
+
+          return {
+            normalPending, normalFinal,
+            sharePending, shareFinal,
+            createPending,
+            createFinal: { count: createRows.length, stored: createRows[0]?.content },
+          };
+        })()""", await_promise=True)
+        assert result == {
+            'normalPending': {
+                'stored': 'normal committed',
+                'editor': 'normal later',
+                'draft': 'normal later',
+            },
+            'normalFinal': {'count': 1, 'stored': 'normal later'},
+            'sharePending': {
+                'stored': 'share committed',
+                'editor': 'share later',
+                'draft': 'share later',
+            },
+            'shareFinal': 'share later',
+            'createPending': {
+                'stored': 'create committed',
+                'editor': 'create later',
+                'newDraft': False,
+                'editDraft': True,
+            },
+            'createFinal': {'count': 1, 'stored': 'create later'},
+        }, result
+    await check('T38 Notes pending writes retain later text', t38_notes_pending_writes_retain_later_text)
+
+    # ── T39: Notes content events preserve dirty DOM and refresh clean views ──
+    async def t39_notes_events_main_and_standalone():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const note = await window.__TAURI__.core.invoke('create_note', {
+            folderId: 1, title: 'event note', content: 'event base'
+          });
+          return { id: note.id, uuid: note.uuid };
+        })()""", await_promise=True)
+
+        async def open_note_editor():
+            await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+            await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+            await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'event note')", timeout=5)
+            await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'event note').click()")
+            await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await open_note_editor()
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'main dirty event text';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+          input.setSelectionRange(5, 5);
+          window.__dirtyNoteNode = input;
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'note', uuid: %s }
+          }));
+        })()""" % json.dumps(fixture['uuid']))
+        await asyncio.sleep(0.15)
+        main_dirty = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          return {
+            sameNode: input === window.__dirtyNoteNode,
+            value: input?.value,
+            selection: input?.selectionStart,
+            focused: document.activeElement === input,
+            conflict: document.querySelector('#panel-notes .note-editor-conflict')?.textContent || ''
+          };
+        })()""")
+        assert main_dirty == {
+            'sameNode': True,
+            'value': 'main dirty event text',
+            'selection': 5,
+            'focused': True,
+            'conflict': 'This note changed elsewhere. Your draft is still open; save will check the original revision.',
+        }, main_dirty
+
+        # Reopen clean, mutate through the guarded native mock, and require a canonical refresh.
+        await cdp.eval("localStorage.removeItem('note_editor_draft_edit_v1_' + %s)" % json.dumps(fixture['uuid']))
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await open_note_editor()
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'note', id: %d });
+          await call('update_note', {
+            id: %d, title: 'event note', content: 'main clean refreshed',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'note', uuid: %s }
+          }));
+        })()""" % (fixture['id'], fixture['id'], json.dumps(fixture['uuid'])), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-preview')?.textContent.includes('main clean refreshed')", timeout=5)
+
+        await cdp.send('Page.navigate', url=f'{TEST_URL}?standalone=1&module=notes')
+        await wait_until(cdp, "document.body.classList.contains('standalone-module-window')", timeout=8)
+        await open_note_editor()
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'standalone dirty event text';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+          input.setSelectionRange(7, 7);
+          window.__dirtyNoteNode = input;
+          window.dispatchEvent(new CustomEvent('snippets:sync-complete'));
+        })()""")
+        await asyncio.sleep(0.15)
+        standalone_dirty = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          return {
+            sameNode: input === window.__dirtyNoteNode,
+            value: input?.value,
+            selection: input?.selectionStart,
+            focused: document.activeElement === input,
+            conflict: document.querySelector('#panel-notes .note-editor-conflict')?.textContent || '',
+            standalone: document.body.classList.contains('standalone-module-window')
+          };
+        })()""")
+        assert standalone_dirty == {
+            'sameNode': True,
+            'value': 'standalone dirty event text',
+            'selection': 7,
+            'focused': True,
+            'conflict': 'This note changed elsewhere. Your draft is still open; save will check the original revision.',
+            'standalone': True,
+        }, standalone_dirty
+
+        await cdp.eval("localStorage.removeItem('note_editor_draft_edit_v1_' + %s)" % json.dumps(fixture['uuid']))
+        await cdp.send('Page.navigate', url=f'{TEST_URL}?standalone=1&module=notes')
+        await wait_until(cdp, "document.body.classList.contains('standalone-module-window')", timeout=8)
+        await open_note_editor()
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'note', id: %d });
+          await call('update_note', {
+            id: %d, title: 'event note', content: 'standalone clean refreshed',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          window.dispatchEvent(new CustomEvent('snippets:sync-complete'));
+        })()""" % (fixture['id'], fixture['id']), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-preview')?.textContent.includes('standalone clean refreshed')", timeout=5)
+    await check('T39 Notes events preserve dirty DOM and refresh clean views', t39_notes_events_main_and_standalone)
+
+    # ── T40: Snippet Delete uses the confirmation snapshot guard ──
+    async def t40_snippet_delete_conflict_keeps_confirmation():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const snippet = await call('create_shortcut', {
+            name: 'delete guarded', value: 'before delete', description: '',
+            links: '[]', obsidianNote: ''
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { id: snippet.id, uuid: snippet.uuid };
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'delete guarded')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'delete guarded').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-shortcuts button')].some(x => x.textContent.trim() === 'Del')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Del').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Confirm Delete'", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const current = await call('get_content_snapshot', { kind: 'snippet', id: %d });
+          await call('update_shortcut', {
+            id: %d, name: 'delete guarded', value: 'agent changed before confirm',
+            description: '', links: '[]', obsidianNote: '',
+            expectedRevision: current.record.revision
+          });
+        })()""" % (fixture['id'], fixture['id']), await_promise=True)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Confirm').click()")
+        await asyncio.sleep(0.2)
+        result = await cdp.eval("""(() => {
+          const stored = JSON.parse(localStorage.getItem('mock.shortcuts') || '[]')
+            .find(row => Number(row.id) === %d);
+          const deleteCall = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(entry => entry.command === 'delete_shortcut');
+          return {
+            modalOpen: document.querySelector('.modal h3')?.textContent === 'Confirm Delete',
+            error: document.querySelector('.modal-error')?.textContent || '',
+            storedValue: stored?.value,
+            guarded: !!deleteCall?.args?.expectedRevision
+          };
+        })()""" % fixture['id'])
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+        assert result == {
+            'modalOpen': True,
+            'error': 'Record changed or editor has no original revision',
+            'storedValue': 'agent changed before confirm',
+            'guarded': True,
+        }, result
+    await check('T40 Snippet delete conflict keeps confirmation', t40_snippet_delete_conflict_keeps_confirmation)
+
+    # ── T41: standalone Snippet events preserve dirty modal / refresh clean detail ──
+    async def t41_standalone_snippet_events():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const snippet = await window.__TAURI__.core.invoke('create_shortcut', {
+            name: 'standalone event snippet', value: 'snippet event base',
+            description: '', links: '[]', obsidianNote: ''
+          });
+          return { id: snippet.id, uuid: snippet.uuid };
+        })()""", await_promise=True)
+
+        async def open_standalone_snippet():
+            await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'standalone event snippet')", timeout=8)
+            await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'standalone event snippet').click()")
+            await wait_until(cdp, "[...document.querySelectorAll('#panel-shortcuts button')].some(x => x.textContent.trim() === 'Edit')", timeout=5)
+
+        await cdp.send('Page.navigate', url=f'{TEST_URL}?standalone=1&module=shortcuts')
+        await wait_until(cdp, "document.body.classList.contains('standalone-module-window')", timeout=8)
+        await open_standalone_snippet()
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "!!document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          input.value = 'standalone snippet dirty';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+          input.setSelectionRange(6, 6);
+          window.__dirtySnippetNode = input;
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'snippet', uuid: %s }
+          }));
+        })()""" % json.dumps(fixture['uuid']))
+        await asyncio.sleep(0.15)
+        dirty = await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          return {
+            sameNode: input === window.__dirtySnippetNode,
+            value: input?.value,
+            selection: input?.selectionStart,
+            focused: document.activeElement === input,
+            conflict: document.querySelector('.snippet-editor-conflict')?.textContent || '',
+            standalone: document.body.classList.contains('standalone-module-window')
+          };
+        })()""")
+        assert dirty == {
+            'sameNode': True,
+            'value': 'standalone snippet dirty',
+            'selection': 6,
+            'focused': True,
+            'conflict': 'This snippet changed elsewhere. Your draft is still open; save will check the original revision.',
+            'standalone': True,
+        }, dirty
+
+        await cdp.eval("localStorage.removeItem('snippet_editor_draft_edit_v1_' + %s)" % json.dumps(fixture['uuid']))
+        await cdp.send('Page.navigate', url=f'{TEST_URL}?standalone=1&module=shortcuts')
+        await wait_until(cdp, "document.body.classList.contains('standalone-module-window')", timeout=8)
+        await open_standalone_snippet()
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'snippet', id: %d });
+          await call('update_shortcut', {
+            id: %d, name: 'standalone event snippet', value: 'standalone snippet clean refreshed',
+            description: '', links: '[]', obsidianNote: '',
+            expectedRevision: base.record.revision
+          });
+          window.dispatchEvent(new CustomEvent('snippets:sync-complete'));
+        })()""" % (fixture['id'], fixture['id']), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-shortcuts .snippet-tab-content')?.textContent.includes('standalone snippet clean refreshed')", timeout=5)
+    await check('T41 Standalone Snippet events preserve dirty and refresh clean', t41_standalone_snippet_events)
+
+    # ── T42: actual Snippet editor Obsidian outcomes keep guarded state ──
+    async def t42_snippet_editor_obsidian_outcomes():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixtures = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          await call('set_setting', { key: 'obsidian_vaults_path', value: '/mock/vaults' });
+          const success = await call('create_shortcut', {
+            name: 'obsidian success ui', value: 'success body', description: '',
+            links: '[]', obsidianNote: ''
+          });
+          const partial = await call('create_shortcut', {
+            name: 'obsidian partial ui', value: 'partial body', description: '',
+            links: '[]', obsidianNote: ''
+          });
+          return { success, partial };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("""(() => {
+          window.__mockObsidianVaults = ['Vault'];
+          window.__mockObsidianFolders = { Vault: ['Docs'] };
+          document.querySelector('.tab-btn[data-tab-id="shortcuts"]').click();
+        })()""")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'obsidian success ui')", timeout=5)
+
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'obsidian success ui').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.modal-overlay button')].some(x => x.textContent.trim() === 'Create note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-overlay button')].find(x => x.textContent.trim() === 'Create note').click()")
+        await wait_until(cdp, "document.querySelectorAll('.modal-overlay').length === 2", timeout=5)
+        await cdp.eval("""(() => {
+          window.__mockObsidianCreateMode = 'success';
+          const top = [...document.querySelectorAll('.modal-overlay')].at(-1);
+          [...top.querySelectorAll('.modal-actions button')]
+            .find(x => x.textContent.trim() === 'Confirm').click();
+        })()""")
+        await wait_until(cdp, "document.querySelectorAll('.modal-overlay').length === 1", timeout=5)
+        await cdp.eval("""(() => {
+          const editor = document.querySelector('.modal-overlay');
+          const value = editor.querySelector('textarea[placeholder^="Value"]');
+          value.value = 'success body after export';
+          value.dispatchEvent(new Event('input', { bubbles: true }));
+          [...editor.querySelectorAll('.modal-actions button')]
+            .find(x => x.textContent.trim() === 'Confirm').click();
+        })()""")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+        success = await cdp.eval("""(() => {
+          const stored = JSON.parse(localStorage.getItem('mock.shortcuts') || '[]')
+            .find(row => Number(row.id) === %d);
+          const calls = (window.__mockContentGuardLog || [])
+            .filter(entry => entry.command === 'create_obsidian_note' && Number(entry.args.snippetId) === %d);
+          return {
+            value: stored?.value,
+            path: stored?.obsidian_note,
+            guarded: !!calls.at(-1)?.args?.expectedRevision
+          };
+        })()""" % (fixtures['success']['id'], fixtures['success']['id']))
+        assert success == {
+            'value': 'success body after export',
+            'path': 'Vault/Docs/obsidian success ui.md',
+            'guarded': True,
+        }, success
+
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'obsidian partial ui').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.modal-overlay button')].some(x => x.textContent.trim() === 'Create note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-overlay button')].find(x => x.textContent.trim() === 'Create note').click()")
+        await wait_until(cdp, "document.querySelectorAll('.modal-overlay').length === 2", timeout=5)
+        await cdp.eval("""(() => {
+          window.__mockObsidianCreateMode = 'partial-link-failure';
+          const top = [...document.querySelectorAll('.modal-overlay')].at(-1);
+          [...top.querySelectorAll('.modal-actions button')]
+            .find(x => x.textContent.trim() === 'Confirm').click();
+        })()""")
+        await asyncio.sleep(0.2)
+        partial = await cdp.eval("""(() => {
+          const overlays = [...document.querySelectorAll('.modal-overlay')];
+          const top = overlays.at(-1);
+          const call = [...(window.__mockContentGuardLog || [])].reverse()
+            .find(entry => entry.command === 'create_obsidian_note' && Number(entry.args.snippetId) === %d);
+          return {
+            overlays: overlays.length,
+            title: top?.querySelector('h3')?.textContent || '',
+            error: top?.querySelector('.modal-error')?.textContent || '',
+            guarded: !!call?.args?.expectedRevision
+          };
+        })()""" % fixtures['partial']['id'])
+        assert partial['overlays'] == 2 and partial['title'] == 'Create Obsidian Note', partial
+        assert 'file exported to Vault/Docs/obsidian partial ui.md' in partial['error'], partial
+        assert 'mock link failure' in partial['error'] and partial['guarded'] is True, partial
+        await cdp.eval("delete window.__mockObsidianCreateMode")
+    await check('T42 Snippet editor Obsidian guarded outcomes', t42_snippet_editor_obsidian_outcomes)
+
+    # ── T43: Notes Back/Cancel require explicit dirty discard ──
+    async def t43_note_cancel_requires_explicit_discard():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          return await window.__TAURI__.core.invoke('create_note', {
+            folderId: 1, title: 'cancel guarded note', content: 'cancel base'
+          });
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'cancel guarded note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'cancel guarded note').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'cancel local draft';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#panel-notes button')]
+            .find(x => x.textContent.trim() === '← Back').click();
+        })()""")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Continue editing').click()")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+        retained = await cdp.eval("""(() => ({
+          value: document.querySelector('#panel-notes .note-content-input')?.value,
+          draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + %s) || 'null')?.snapshot?.content
+        }))()""" % json.dumps(fixture['uuid']))
+        assert retained == {'value': 'cancel local draft', 'draft': 'cancel local draft'}, retained
+
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        draft_exists = await cdp.eval("!!localStorage.getItem('note_editor_draft_edit_v1_' + %s)" % json.dumps(fixture['uuid']))
+        assert draft_exists is False, 'explicit discard left the Note draft behind'
+    await check('T43 Note cancel requires explicit discard', t43_note_cancel_requires_explicit_discard)
+
+    # ── T44: Snippet pinned-chip drag sends the exact guarded set ──
+    async def t44_snippet_ui_reorder_is_guarded():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          await call('set_setting', { key: 'snippets_show_pinned_panel', value: '1' });
+          const first = await call('create_shortcut', {
+            name: 'reorder snippet A', value: 'A', description: '', links: '[]', obsidianNote: ''
+          });
+          const second = await call('create_shortcut', {
+            name: 'reorder snippet B', value: 'B', description: '', links: '[]', obsidianNote: ''
+          });
+          const firstBase = await call('get_content_snapshot', { kind: 'snippet', id: first.id });
+          const secondBase = await call('get_content_snapshot', { kind: 'snippet', id: second.id });
+          await call('set_shortcut_pinned', {
+            id: first.id, isPinned: true, expectedRevision: firstBase.record.revision
+          });
+          await call('set_shortcut_pinned', {
+            id: second.id, isPinned: true, expectedRevision: secondBase.record.revision
+          });
+          window.__mockContentGuardLog = [];
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-shortcuts .snippet-pinned-toggle')", timeout=5)
+        await cdp.eval("""(() => {
+          const toggle = document.querySelector('#panel-shortcuts .snippet-pinned-toggle');
+          if (toggle?.dataset.active !== '1') toggle.click();
+        })()""")
+        await wait_until(cdp, """(() => {
+          const labels = [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip-label')]
+            .map(x => x.textContent);
+          return labels.includes('reorder snippet A') && labels.includes('reorder snippet B');
+        })()""", timeout=5)
+        await cdp.eval("""(async () => {
+          const chips = [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip')];
+          const from = chips.find(chip => chip.textContent.includes('reorder snippet B'));
+          const to = chips.find(chip => chip.textContent.includes('reorder snippet A'));
+          const fr = from.getBoundingClientRect();
+          const tr = to.getBoundingClientRect();
+          const emit = (target, type, x, y, buttons = 1) => target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 44, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(from, 'pointerdown', fr.left + fr.width / 2, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', fr.left - 16, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', tr.left + 3, tr.top + tr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointerup', tr.left + 3, tr.top + tr.height / 2, 0);
+        })()""")
+        await wait_until(cdp, """(() => {
+          const labels = [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip-label')]
+            .map(x => x.textContent);
+          return labels.indexOf('reorder snippet B') >= 0
+            && labels.indexOf('reorder snippet B') < labels.indexOf('reorder snippet A');
+        })()""", timeout=5)
+        guarded = await cdp.eval("""(() => {
+          const call = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(entry => entry.command === 'reorder_pinned_shortcuts');
+          const ids = call?.args?.ids || [];
+          const revisions = call?.args?.expectedRevisions || [];
+          return {
+            ids: ids.length,
+            revisions: revisions.length,
+            exact: ids.length >= 2 && revisions.length === ids.length
+              && ids.every(id => revisions.some(item => Number(item.id) === Number(id) && !!item.revision))
+              && new Set(ids.map(Number)).size === ids.length
+              && new Set(revisions.map(item => Number(item.id))).size === revisions.length
+          };
+        })()""")
+        assert guarded['ids'] == guarded['revisions'] and guarded['exact'] is True, guarded
+    await check('T44 Snippet UI reorder sends guarded set', t44_snippet_ui_reorder_is_guarded)
+
+    # ── T45: guarded pin/reorder conflicts remain readable and canonical ──
+    async def t45_snippet_ui_guard_conflicts_are_readable():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          await call('set_setting', { key: 'snippets_show_pinned_panel', value: '1' });
+          const pin = await call('create_shortcut', {
+            name: 'pin conflict ui', value: 'pin base', description: '', links: '[]', obsidianNote: ''
+          });
+          const first = await call('create_shortcut', {
+            name: 'order conflict A', value: 'A', description: '', links: '[]', obsidianNote: ''
+          });
+          const second = await call('create_shortcut', {
+            name: 'order conflict B', value: 'B', description: '', links: '[]', obsidianNote: ''
+          });
+          await call('set_shortcut_pinned', { id: first.id, isPinned: true });
+          await call('set_shortcut_pinned', { id: second.id, isPinned: true });
+          await window.__mockSetTrustedWrites(true);
+          return { pin, first, second };
+        })()""", await_promise=True)
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'pin conflict ui')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'pin conflict ui').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-shortcuts .snippet-pin-button')", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          let injected = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'set_shortcut_pinned' && !injected) {
+              injected = true;
+              const base = await invoke('get_content_snapshot', { kind: 'snippet', id: args.id });
+              await invoke('update_shortcut', {
+                id: args.id, name: base.model.name, value: 'pin changed externally',
+                description: base.model.description || '', links: base.model.links || '[]',
+                obsidianNote: base.model.obsidian_note || '', expectedRevision: base.record.revision
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterPinConflict = () => { window.__TAURI__.core.invoke = invoke; };
+        })()""")
+        await cdp.eval("document.querySelector('#panel-shortcuts .snippet-pin-button').click()")
+        await wait_until(cdp, "!!document.querySelector('.error-dialog-overlay')", timeout=5)
+        pin_result = await cdp.eval("""(() => {
+          const stored = JSON.parse(localStorage.getItem('mock.shortcuts') || '[]')
+            .find(row => Number(row.id) === %d);
+          return {
+            error: document.querySelector('.error-dialog-message')?.textContent || '',
+            pinned: !!stored?.is_pinned,
+            value: stored?.value
+          };
+        })()""" % fixture['pin']['id'])
+        assert 'Record changed or editor has no original revision' in pin_result['error'], pin_result
+        assert pin_result['pinned'] is False and pin_result['value'] == 'pin changed externally', pin_result
+        await cdp.eval("""(() => {
+          window.__restoreInvokeAfterPinConflict?.();
+          delete window.__restoreInvokeAfterPinConflict;
+          document.querySelector('.error-dialog-ok')?.click();
+        })()""")
+        await wait_until(cdp, "!document.querySelector('.error-dialog-overlay')", timeout=3)
+
+        await cdp.eval("""(() => {
+          const toggle = document.querySelector('#panel-shortcuts .snippet-pinned-toggle');
+          if (toggle?.dataset.active !== '1') toggle.click();
+        })()""")
+        await wait_until(cdp, "[...document.querySelectorAll('.snippet-pinned-chip-label')].some(x => x.textContent === 'order conflict B')", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          let injected = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'reorder_pinned_shortcuts' && !injected) {
+              injected = true;
+              const id = args.ids[0];
+              const base = await invoke('get_content_snapshot', { kind: 'snippet', id });
+              await invoke('update_shortcut', {
+                id, name: base.model.name, value: base.model.value + ' external',
+                description: base.model.description || '', links: base.model.links || '[]',
+                obsidianNote: base.model.obsidian_note || '', expectedRevision: base.record.revision
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterReorderConflict = () => { window.__TAURI__.core.invoke = invoke; };
+        })()""")
+        await cdp.eval("""(async () => {
+          const chips = [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip')];
+          const from = chips.find(chip => chip.textContent.includes('order conflict B'));
+          const to = chips.find(chip => chip.textContent.includes('order conflict A'));
+          const fr = from.getBoundingClientRect();
+          const tr = to.getBoundingClientRect();
+          const emit = (target, type, x, y, buttons = 1) => target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 45, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(from, 'pointerdown', fr.left + fr.width / 2, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', fr.left - 16, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', tr.left + 3, tr.top + tr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointerup', tr.left + 3, tr.top + tr.height / 2, 0);
+        })()""")
+        await wait_until(cdp, "!!document.querySelector('.error-dialog-overlay')", timeout=5)
+        reorder_result = await cdp.eval("""(() => ({
+          error: document.querySelector('.error-dialog-message')?.textContent || '',
+          labels: [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip-label')]
+            .map(x => x.textContent)
+            .filter(x => x.startsWith('order conflict'))
+        }))()""")
+        assert 'Record changed or editor has no original revision' in reorder_result['error'], reorder_result
+        assert reorder_result['labels'] == ['order conflict A', 'order conflict B'], reorder_result
+        await cdp.eval("""(() => {
+          window.__restoreInvokeAfterReorderConflict?.();
+          delete window.__restoreInvokeAfterReorderConflict;
+          document.querySelector('.error-dialog-ok')?.click();
+        })()""")
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T45 Snippet UI guard conflicts stay readable', t45_snippet_ui_guard_conflicts_are_readable)
+
+    # ── T46: Notes navigation protects dirty and pending editor sessions ──
+    async def t46_note_navigation_and_pending_save_session():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const folder = await call('create_note_folder', {
+            name: 'Navigation guard folder', sortOrder: 50, parentId: null
+          });
+          const first = await call('create_note', {
+            folderId: 1, title: 'navigation note A', content: 'navigation base A'
+          });
+          const second = await call('create_note', {
+            folderId: folder.id, title: 'navigation note B', content: 'navigation base B'
+          });
+          return { folder, first, second };
+        })()""", await_promise=True)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'navigation note A')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'navigation note A').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'navigation dirty A';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#panel-notes .folder-name')]
+            .find(x => x.textContent.trim() === 'Navigation guard folder').click();
+        })()""")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Continue editing').click()")
+        retained = await cdp.eval("document.querySelector('#panel-notes .note-content-input')?.value")
+        assert retained == 'navigation dirty A', retained
+
+        await cdp.eval("""(() => {
+          [...document.querySelectorAll('#panel-notes .folder-name')]
+            .find(x => x.textContent.trim() === 'Navigation guard folder').click();
+        })()""")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'navigation note B')", timeout=5)
+
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes button')].some(x => x.textContent.trim() === '+ New Note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes button')].find(x => x.textContent.trim() === '+ New Note').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-title-input')", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__pendingCreateNoteStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'create_note' && !window.__pendingCreateNoteStarted) {
+              window.__pendingCreateNoteStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolvePendingCreateNote = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterPendingCreate = () => { window.__TAURI__.core.invoke = invoke; };
+          const title = document.querySelector('#panel-notes .note-title-input');
+          const content = document.querySelector('#panel-notes .note-content-input');
+          title.value = 'pending navigation create A';
+          title.dispatchEvent(new Event('input', { bubbles: true }));
+          content.value = 'pending create body A';
+          content.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#panel-notes .note-actions button')]
+            .find(x => x.textContent.trim() === 'Save').click();
+        })()""")
+        await wait_until(cdp, "window.__pendingCreateNoteStarted === true", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Navigation guard folder').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'navigation note B')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'navigation note B').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const content = document.querySelector('#panel-notes .note-content-input');
+          content.value = 'dirty editor B while A saves';
+          content.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        await cdp.eval("window.__resolvePendingCreateNote()", await_promise=True)
+        await wait_until(cdp, "JSON.parse(localStorage.getItem('mock.notes') || '[]').some(x => x.title === 'pending navigation create A')", timeout=5)
+        result = await cdp.eval("""(() => {
+          window.__restoreInvokeAfterPendingCreate?.();
+          delete window.__restoreInvokeAfterPendingCreate;
+          delete window.__resolvePendingCreateNote;
+          return {
+            title: document.querySelector('#panel-notes .note-title-input')?.value,
+            content: document.querySelector('#panel-notes .note-content-input')?.value,
+            pendingRows: JSON.parse(localStorage.getItem('mock.notes') || '[]')
+              .filter(x => x.title === 'pending navigation create A').length
+          };
+        })()""")
+        assert result == {
+            'title': 'navigation note B',
+            'content': 'dirty editor B while A saves',
+            'pendingRows': 1,
+        }, result
+    await check('T46 Notes navigation and pending save stay session-bound', t46_note_navigation_and_pending_save_session)
+
+    # ── T47: Open current never consumes an unrecovered unsafe draft ──
+    async def t47_open_current_preserves_unsafe_drafts():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'unsafe current note', content: 'saved note body'
+          });
+          const snippet = await call('create_shortcut', {
+            name: 'unsafe current snippet', value: 'saved snippet body',
+            description: '', links: '[]', obsidianNote: ''
+          });
+          const noteBase = await call('get_content_snapshot', { kind: 'note', id: note.id });
+          const snippetBase = await call('get_content_snapshot', { kind: 'snippet', id: snippet.id });
+          const noteKey = 'note_editor_draft_edit_v1_' + note.uuid;
+          const snippetKey = 'snippet_editor_draft_edit_v1_' + snippet.uuid;
+          localStorage.setItem(noteKey, JSON.stringify({
+            snapshot: { title: 'unsafe note draft', content: 'protected unsafe note body', is_pinned: false },
+            baseline: {
+              kind: 'note', id: note.id, uuid: note.uuid,
+              revision: noteBase.record.revision, profileId: 'other-note-profile'
+            },
+            originalSnapshot: noteBase
+          }));
+          localStorage.setItem(snippetKey, JSON.stringify({
+            snapshot: {
+              name: 'unsafe snippet draft', value: 'protected unsafe snippet body',
+              description: '', links: []
+            },
+            baseline: {
+              kind: 'snippet', id: snippet.id, uuid: snippet.uuid,
+              revision: snippetBase.record.revision, profileId: 'other-snippet-profile'
+            },
+            originalSnapshot: snippetBase
+          }));
+          return {
+            note, snippet, noteKey, snippetKey,
+            noteRaw: localStorage.getItem(noteKey), snippetRaw: localStorage.getItem(snippetKey)
+          };
+        })()""", await_promise=True)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'unsafe current note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'unsafe current note').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes button')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes button')].find(x => x.textContent.trim() === '← Back').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        note_clean_close = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(
+            'note_editor_draft_recovery_v1_' + %s + '_'));
+          return { working: localStorage.getItem(%s), recovery: keys.map(key => localStorage.getItem(key)) };
+        })()""" % (json.dumps(fixture['note']['uuid']), json.dumps(fixture['noteKey'])))
+        assert note_clean_close == {
+            'working': None,
+            'recovery': [fixture['noteRaw']],
+        }, 'clean Back consumed the unsafe Note draft'
+
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'unsafe current note').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'new current note edit';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        note_after_edit = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(
+            'note_editor_draft_recovery_v1_' + %s + '_'));
+          return {
+            working: JSON.parse(localStorage.getItem(%s) || 'null')?.snapshot?.content,
+            recovery: keys.map(key => localStorage.getItem(key))
+          };
+        })()""" % (json.dumps(fixture['note']['uuid']), json.dumps(fixture['noteKey'])))
+        assert note_after_edit == {
+            'working': 'new current note edit',
+            'recovery': [fixture['noteRaw']],
+        }, 'editing current Note overwrote the unsafe draft'
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        note_after_discard = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(
+            'note_editor_draft_recovery_v1_' + %s + '_'));
+          return { working: localStorage.getItem(%s), recovery: keys.map(key => localStorage.getItem(key)) };
+        })()""" % (json.dumps(fixture['note']['uuid']), json.dumps(fixture['noteKey'])))
+        assert note_after_discard == {
+            'working': None,
+            'recovery': [fixture['noteRaw']],
+        }, 'discarding current Note consumed the unsafe draft'
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'unsafe current snippet')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'unsafe current snippet').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await wait_until(cdp, "!!document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          input.value = 'new current snippet edit';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        snippet_after_edit = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(
+            'snippet_editor_draft_recovery_v1_' + %s + '_'));
+          return {
+            working: JSON.parse(localStorage.getItem(%s) || 'null')?.snapshot?.value,
+            recovery: keys.map(key => localStorage.getItem(key))
+          };
+        })()""" % (json.dumps(fixture['snippet']['uuid']), json.dumps(fixture['snippetKey'])))
+        assert snippet_after_edit == {
+            'working': 'new current snippet edit',
+            'recovery': [fixture['snippetRaw']],
+        }, 'editing current Snippet overwrote the unsafe draft'
+        await cdp.eval("[...document.querySelectorAll('.modal-overlay .modal-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.modal h3')].at(-1)?.textContent === 'Discard unsaved changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+        snippet_after_discard = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(
+            'snippet_editor_draft_recovery_v1_' + %s + '_'));
+          return { working: localStorage.getItem(%s), recovery: keys.map(key => localStorage.getItem(key)) };
+        })()""" % (json.dumps(fixture['snippet']['uuid']), json.dumps(fixture['snippetKey'])))
+        assert snippet_after_discard == {
+            'working': None,
+            'recovery': [fixture['snippetRaw']],
+        }, 'discarding current Snippet consumed the unsafe draft'
+    await check('T47 Open current preserves unsafe Note and Snippet drafts', t47_open_current_preserves_unsafe_drafts)
+
+    # ── T48: Note delete confirmation freezes its identity + revision ──
+    async def t48_note_delete_confirmation_keeps_opening_witness():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'delete witness note', content: 'delete witness base'
+          });
+          await window.__mockSetTrustedWrites(true);
+          return note;
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'delete witness note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'delete witness note').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-actions button')].some(x => x.textContent.trim() === 'Delete')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Delete').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Delete Note'", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'note', id: %d });
+          await call('update_note', {
+            id: %d, title: 'delete witness changed externally', content: 'external body',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'note', uuid: %s }
+          }));
+        })()""" % (fixture['id'], fixture['id'], json.dumps(fixture['uuid'])), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'delete witness changed externally'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Confirm').click()")
+        await wait_until(cdp, "document.querySelector('.modal-error')?.textContent.includes('Record changed')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const stored = JSON.parse(localStorage.getItem('mock.notes') || '[]')
+            .find(note => Number(note.id) === %d);
+          const call = [...(window.__mockContentGuardLog || [])].reverse()
+            .find(entry => entry.command === 'delete_note');
+          return {
+            modalOpen: document.querySelector('.modal h3')?.textContent === 'Delete Note',
+            storedTitle: stored?.title,
+            deleteId: call?.args?.id,
+            guarded: !!call?.args?.expectedRevision
+          };
+        })()""" % fixture['id'])
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+        assert result == {
+            'modalOpen': True,
+            'storedTitle': 'delete witness changed externally',
+            'deleteId': fixture['id'],
+            'guarded': True,
+        }, result
+    await check('T48 Note delete keeps confirmation snapshot witness', t48_note_delete_confirmation_keeps_opening_witness)
+
+    # ── T49: rendered pin order keeps its original revision witnesses ──
+    async def t49_pinned_reorder_rejects_pre_snapshot_external_order():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          await call('set_setting', { key: 'snippets_show_pinned_panel', value: '1' });
+          const notes = [];
+          const snippets = [];
+          for (const label of ['A', 'B', 'C']) {
+            const note = await call('create_note', {
+              folderId: 1, title: 'stale note order ' + label, content: label
+            });
+            const noteBase = await call('get_content_snapshot', { kind: 'note', id: note.id });
+            await call('update_note', {
+              id: note.id, title: note.title, content: note.content,
+              isPinned: true, expectedRevision: noteBase.record.revision
+            });
+            notes.push(note);
+            const snippet = await call('create_shortcut', {
+              name: 'stale snippet order ' + label, value: label,
+              description: '', links: '[]', obsidianNote: ''
+            });
+            const snippetBase = await call('get_content_snapshot', { kind: 'snippet', id: snippet.id });
+            await call('set_shortcut_pinned', {
+              id: snippet.id, isPinned: true, expectedRevision: snippetBase.record.revision
+            });
+            snippets.push(snippet);
+          }
+          await window.__mockSetTrustedWrites(true);
+          return { notes, snippets };
+        })()""", await_promise=True)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .pinned-chip-label')].some(x => x.textContent === 'stale note order C')", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const ids = %s;
+          const snapshots = await Promise.all(ids.map(id => call('get_content_snapshot', { kind: 'note', id })));
+          await call('reorder_pinned_notes', {
+            ids,
+            expectedRevisions: snapshots.map(snapshot => ({
+              id: snapshot.model.id, revision: snapshot.record.revision
+            }))
+          });
+        })()""" % json.dumps([fixture['notes'][2]['id'], fixture['notes'][1]['id'], fixture['notes'][0]['id']]), await_promise=True)
+        await cdp.eval("""(async () => {
+          const chips = [...document.querySelectorAll('#panel-notes .pinned-chip')];
+          const from = chips.find(chip => chip.textContent.includes('stale note order B'));
+          const to = chips.find(chip => chip.textContent.includes('stale note order A'));
+          const fr = from.getBoundingClientRect();
+          const tr = to.getBoundingClientRect();
+          const emit = (target, type, x, y, buttons = 1) => target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 49, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(from, 'pointerdown', fr.left + fr.width / 2, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', fr.left - 16, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', tr.left + 3, tr.top + tr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointerup', tr.left + 3, tr.top + tr.height / 2, 0);
+        })()""")
+        await wait_until(cdp, "!!document.querySelector('.error-dialog-overlay')", timeout=5)
+        note_result = await cdp.eval("""(() => ({
+          error: document.querySelector('.error-dialog-message')?.textContent || '',
+          labels: [...document.querySelectorAll('#panel-notes .pinned-chip-label')]
+            .map(x => x.textContent).filter(x => x.startsWith('stale note order'))
+        }))()""")
+        assert 'Record changed or editor has no original revision' in note_result['error'], note_result
+        assert note_result['labels'] == [
+            'stale note order C', 'stale note order B', 'stale note order A'
+        ], note_result
+        await cdp.eval("document.querySelector('.error-dialog-ok').click()")
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip-label')].some(x => x.textContent === 'stale snippet order C')", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const ids = %s;
+          const snapshots = await Promise.all(ids.map(id => call('get_content_snapshot', { kind: 'snippet', id })));
+          await call('reorder_pinned_shortcuts', {
+            ids,
+            expectedRevisions: snapshots.map(snapshot => ({
+              id: snapshot.model.id, revision: snapshot.record.revision
+            }))
+          });
+        })()""" % json.dumps([fixture['snippets'][2]['id'], fixture['snippets'][1]['id'], fixture['snippets'][0]['id']]), await_promise=True)
+        await cdp.eval("""(async () => {
+          const chips = [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip')];
+          const from = chips.find(chip => chip.textContent.includes('stale snippet order B'));
+          const to = chips.find(chip => chip.textContent.includes('stale snippet order A'));
+          const fr = from.getBoundingClientRect();
+          const tr = to.getBoundingClientRect();
+          const emit = (target, type, x, y, buttons = 1) => target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 50, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(from, 'pointerdown', fr.left + fr.width / 2, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', fr.left - 16, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', tr.left + 3, tr.top + tr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointerup', tr.left + 3, tr.top + tr.height / 2, 0);
+        })()""")
+        await wait_until(cdp, "!!document.querySelector('.error-dialog-overlay')", timeout=5)
+        snippet_result = await cdp.eval("""(() => ({
+          error: document.querySelector('.error-dialog-message')?.textContent || '',
+          labels: [...document.querySelectorAll('#panel-shortcuts .snippet-pinned-chip-label')]
+            .map(x => x.textContent).filter(x => x.startsWith('stale snippet order'))
+        }))()""")
+        assert 'Record changed or editor has no original revision' in snippet_result['error'], snippet_result
+        assert snippet_result['labels'] == [
+            'stale snippet order C', 'stale snippet order B', 'stale snippet order A'
+        ], snippet_result
+        await cdp.eval("""(() => {
+          document.querySelector('.error-dialog-ok').click();
+          window.__mockSetTrustedWrites(false);
+        })()""")
+    await check('T49 Pinned reorder rejects stale displayed witnesses', t49_pinned_reorder_rejects_pre_snapshot_external_order)
+
+    # ── T50: clean Snippet editors refresh; mid-refresh typing wins ──
+    async def t50_snippet_clean_and_mid_refresh_events():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const clean = await call('create_shortcut', {
+            name: 'clean refresh snippet', value: 'clean refresh base',
+            description: '', links: '[]', obsidianNote: ''
+          });
+          const racing = await call('create_shortcut', {
+            name: 'racing refresh snippet', value: 'racing refresh base',
+            description: '', links: '[]', obsidianNote: ''
+          });
+          return { clean, racing };
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'clean refresh snippet')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'clean refresh snippet').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')?.value === 'clean refresh base'", timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'snippet', id: %d });
+          await call('update_shortcut', {
+            id: %d, name: 'clean refresh snippet', value: 'clean refresh external',
+            description: '', links: '[]', obsidianNote: '',
+            expectedRevision: base.record.revision
+          });
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'snippet', uuid: %s }
+          }));
+        })()""" % (fixture['clean']['id'], fixture['clean']['id'], json.dumps(fixture['clean']['uuid'])), await_promise=True)
+        await wait_until(cdp, "document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')?.value === 'clean refresh external'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-overlay .modal-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'racing refresh snippet').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')?.value === 'racing refresh base'", timeout=5)
+        await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const base = await invoke('get_content_snapshot', { kind: 'snippet', id: %d });
+          await invoke('update_shortcut', {
+            id: %d, name: 'racing refresh snippet', value: 'racing refresh external',
+            description: '', links: '[]', obsidianNote: '',
+            expectedRevision: base.record.revision
+          });
+          window.__snippetRefreshReadStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'get_content_snapshot'
+                && Number(args.id) === %d
+                && !window.__snippetRefreshReadStarted) {
+              window.__snippetRefreshReadStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolveSnippetRefreshRead = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterSnippetRefresh = () => { window.__TAURI__.core.invoke = invoke; };
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'snippet', uuid: %s }
+          }));
+        })()""" % (
+            fixture['racing']['id'], fixture['racing']['id'], fixture['racing']['id'],
+            json.dumps(fixture['racing']['uuid'])
+        ), await_promise=True)
+        await wait_until(cdp, "window.__snippetRefreshReadStarted === true", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          window.__racingSnippetInput = input;
+          input.value = 'local typing during snippet refresh';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+          input.setSelectionRange(7, 7);
+        })()""")
+        await cdp.eval("window.__resolveSnippetRefreshRead()", await_promise=True)
+        await wait_until(cdp, "document.querySelector('.snippet-editor-conflict')?.textContent.includes('changed elsewhere')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          window.__restoreInvokeAfterSnippetRefresh?.();
+          delete window.__restoreInvokeAfterSnippetRefresh;
+          delete window.__resolveSnippetRefreshRead;
+          return {
+            sameNode: input === window.__racingSnippetInput,
+            value: input?.value,
+            selection: input?.selectionStart,
+            focused: document.activeElement === input,
+            conflict: document.querySelector('.snippet-editor-conflict')?.textContent || ''
+          };
+        })()""")
+        assert result == {
+            'sameNode': True,
+            'value': 'local typing during snippet refresh',
+            'selection': 7,
+            'focused': True,
+            'conflict': 'This snippet changed elsewhere. Your draft is still open; save will check the original revision.',
+        }, result
+    await check('T50 Snippet clean and mid-refresh events are coherent', t50_snippet_clean_and_mid_refresh_events)
+
+    # ── T51: Notes recheck editor session after refresh awaits ──
+    async def t51_note_mid_refresh_typing_and_navigation():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const folder = await call('create_note_folder', {
+            name: 'Refresh navigation folder', sortOrder: 60, parentId: null
+          });
+          const first = await call('create_note', {
+            folderId: 1, title: 'refresh race note A', content: 'refresh race base A'
+          });
+          const second = await call('create_note', {
+            folderId: folder.id, title: 'refresh race note B', content: 'refresh race base B'
+          });
+          return { folder, first, second };
+        })()""", await_promise=True)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'refresh race note A')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'refresh race note A').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const base = await invoke('get_content_snapshot', { kind: 'note', id: %d });
+          await invoke('update_note', {
+            id: %d, title: 'refresh race note A', content: 'refresh race external A1',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          window.__noteRefreshReadStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if ((command === 'get_content_snapshot' || command === 'list_notes')
+                && !window.__noteRefreshReadStarted) {
+              window.__noteRefreshReadStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolveNoteRefreshRead = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterNoteRefresh = () => { window.__TAURI__.core.invoke = invoke; };
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'note', uuid: %s }
+          }));
+        })()""" % (fixture['first']['id'], fixture['first']['id'], json.dumps(fixture['first']['uuid'])), await_promise=True)
+        await wait_until(cdp, "window.__noteRefreshReadStarted === true", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          window.__noteRefreshInput = input;
+          window.__noteRefreshInputError = '';
+          input.value = 'local typing during note refresh';
+          try { input.dispatchEvent(new Event('input', { bubbles: true })); }
+          catch (err) { window.__noteRefreshInputError = String(err?.message || err); }
+          input.focus();
+          input.setSelectionRange(8, 8);
+        })()""")
+        await cdp.eval("window.__resolveNoteRefreshRead()", await_promise=True)
+        await wait_until(cdp, "document.querySelector('.note-editor-conflict')?.textContent.includes('changed elsewhere')", timeout=5)
+        typing_result = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          window.__restoreInvokeAfterNoteRefresh?.();
+          delete window.__restoreInvokeAfterNoteRefresh;
+          delete window.__resolveNoteRefreshRead;
+          return {
+            sameNode: input === window.__noteRefreshInput,
+            value: input?.value,
+            selection: input?.selectionStart,
+            focused: document.activeElement === input,
+            listenerError: window.__noteRefreshInputError,
+            conflict: document.querySelector('.note-editor-conflict')?.textContent || ''
+          };
+        })()""")
+        assert typing_result == {
+            'sameNode': True,
+            'value': 'local typing during note refresh',
+            'selection': 8,
+            'focused': True,
+            'listenerError': '',
+            'conflict': 'This note changed elsewhere. Your draft is still open; save will check the original revision.',
+        }, typing_result
+
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'refresh race note A').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-title-input')", timeout=5)
+        await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const base = await invoke('get_content_snapshot', { kind: 'note', id: %d });
+          await invoke('update_note', {
+            id: %d, title: 'refresh race note A', content: 'refresh race external A2',
+            isPinned: false, expectedRevision: base.record.revision
+          });
+          window.__noteNavigationRefreshStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if ((command === 'get_content_snapshot' || command === 'list_notes')
+                && !window.__noteNavigationRefreshStarted) {
+              window.__noteNavigationRefreshStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolveNoteNavigationRefresh = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterNoteNavigationRefresh = () => {
+            window.__TAURI__.core.invoke = invoke;
+          };
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'note', uuid: %s }
+          }));
+        })()""" % (fixture['first']['id'], fixture['first']['id'], json.dumps(fixture['first']['uuid'])), await_promise=True)
+        await wait_until(cdp, "window.__noteNavigationRefreshStarted === true", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Refresh navigation folder').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'refresh race note B')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'refresh race note B').click()")
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'refresh race note B'", timeout=5)
+        await cdp.eval("window.__resolveNoteNavigationRefresh()", await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'refresh race note B'", timeout=5)
+        navigation_result = await cdp.eval("""(() => {
+          window.__restoreInvokeAfterNoteNavigationRefresh?.();
+          delete window.__restoreInvokeAfterNoteNavigationRefresh;
+          delete window.__resolveNoteNavigationRefresh;
+          return {
+            title: document.querySelector('#panel-notes .note-title-input')?.value,
+            content: document.querySelector('#panel-notes .note-preview')?.textContent
+              || document.querySelector('#panel-notes .note-content-input')?.value || ''
+          };
+        })()""")
+        assert navigation_result['title'] == 'refresh race note B', navigation_result
+        assert 'refresh race base B' in navigation_result['content'], navigation_result
+    await check('T51 Note mid-refresh typing/navigation stays session-bound', t51_note_mid_refresh_typing_and_navigation)
+
+    # ── T52: Share joining an ordinary Save inherits its rejection ──
+    async def t52_share_joined_failed_save_aborts_publication():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'joined save share note', content: 'joined save base'
+          });
+          await window.__mockSetTrustedWrites(true);
+          return note;
+        })()""", await_promise=True)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'joined save share note')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'joined save share note').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__joinedSaveStarted = false;
+          window.__mockCommandLog = [];
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'update_note' && !window.__joinedSaveStarted) {
+              window.__joinedSaveStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__rejectJoinedSave = async () => {
+                  try {
+                    const current = await invoke('get_content_snapshot', {
+                      kind: 'note', id: args.id
+                    });
+                    await invoke('update_note', {
+                      id: args.id, title: current.model.title,
+                      content: 'joined save external winner', isPinned: current.model.is_pinned,
+                      expectedRevision: current.record.revision
+                    });
+                    resolve(await invoke(command, args));
+                  } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterJoinedSave = () => { window.__TAURI__.core.invoke = invoke; };
+          const content = document.querySelector('#panel-notes .note-content-input');
+          content.value = 'joined save local draft';
+          content.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#panel-notes .note-actions button')]
+            .find(x => x.textContent.trim() === 'Save').click();
+        })()""")
+        await wait_until(cdp, "window.__joinedSaveStarted === true", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === '🔗').click()")
+        await wait_until(cdp, "!!document.querySelector('.share-link-dialog')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.share-link-actions button')].find(x => x.textContent.trim() === 'Create link').click()")
+        await cdp.eval("window.__rejectJoinedSave()", await_promise=True)
+        await wait_until(cdp, """(() => {
+          const commands = (window.__mockCommandLog || []).map(entry => entry.command);
+          return commands.includes('create_share_link')
+            || document.querySelector('.error-dialog h3')?.textContent === 'Share link create failed';
+        })()""", timeout=5)
+        result = await cdp.eval("""(() => {
+          const commands = (window.__mockCommandLog || []).map(entry => entry.command);
+          const stored = JSON.parse(localStorage.getItem('mock.notes') || '[]')
+            .find(note => Number(note.id) === %d);
+          window.__restoreInvokeAfterJoinedSave?.();
+          delete window.__restoreInvokeAfterJoinedSave;
+          delete window.__rejectJoinedSave;
+          return {
+            commands,
+            storedContent: stored?.content,
+            editorContent: document.querySelector('#panel-notes .note-content-input')?.value,
+            shareError: document.querySelector('.error-dialog h3')?.textContent || '',
+            shareOpen: !!document.querySelector('.share-link-dialog')
+          };
+        })()""" % fixture['id'])
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+        assert 'trigger_sync' not in result['commands'], result
+        assert 'create_share_link' not in result['commands'], result
+        assert result['storedContent'] == 'joined save external winner', result
+        assert result['editorContent'] == 'joined save local draft', result
+        assert result['shareError'] == 'Share link create failed' and result['shareOpen'] is True, result
+    await check('T52 Share joined failed Save aborts publication', t52_share_joined_failed_save_aborts_publication)
+
+    # ── T53: unsafe Note recovery and current working drafts use separate keys ──
+    async def t53_note_recovery_and_working_drafts_survive_restart():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const note = await call('create_note', {
+            folderId: 1, title: 'separate note drafts', content: 'saved note body'
+          });
+          const base = await call('get_content_snapshot', { kind: 'note', id: note.id });
+          const key = 'note_editor_draft_edit_v1_' + note.uuid;
+          const unsafe = JSON.stringify({
+            updatedAt: '2026-09-18T10:00:00.000Z',
+            snapshot: { title: 'unsafe note draft', content: 'protected note recovery body', is_pinned: false },
+            baseline: {
+              kind: 'note', id: note.id, uuid: note.uuid,
+              revision: base.record.revision, profileId: 'foreign-note-profile'
+            },
+            originalSnapshot: base
+          });
+          localStorage.setItem(key, unsafe);
+          return { note, key, unsafe };
+        })()""", await_promise=True)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'separate note drafts')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'separate note drafts').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'restart-safe current note edit';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        separated = await cdp.eval("""(() => {
+          const normalKey = %s;
+          const recoveryPrefix = 'note_editor_draft_recovery_v1_' + %s + '_';
+          const recoveryKeys = Object.keys(localStorage).filter(key => key.startsWith(recoveryPrefix));
+          return {
+            working: JSON.parse(localStorage.getItem(normalKey) || 'null')?.snapshot?.content,
+            recoveryCount: recoveryKeys.length,
+            recoveryRaw: recoveryKeys.length === 1 ? localStorage.getItem(recoveryKeys[0]) : null
+          };
+        })()""" % (json.dumps(fixture['key']), json.dumps(fixture['note']['uuid'])))
+        assert separated == {
+            'working': 'restart-safe current note edit',
+            'recoveryCount': 1,
+            'recoveryRaw': fixture['unsafe'],
+        }, separated
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"notes\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'separate note drafts')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'separate note drafts').click()")
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-preview')?.textContent.includes('restart-safe current note edit')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes button')].find(x => x.textContent.trim() === '← Back').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'separate note drafts').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        recovery_text = await cdp.eval("document.querySelector('.modal-body')?.textContent || ''")
+        assert 'protected note recovery body' in recovery_text, recovery_text
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'saved through share';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#panel-notes .note-toolbar button')]
+            .find(x => x.textContent.trim() === '🔗').click();
+        })()""")
+        await wait_until(cdp, "!!document.querySelector('.share-link-dialog')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.share-link-actions button')].find(x => x.textContent.trim() === 'Create link').click()")
+        await wait_until(cdp, "!document.querySelector('.share-link-dialog')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes button')].find(x => x.textContent.trim() === '← Back').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        after_share = await cdp.eval("""(() => {
+          const prefix = 'note_editor_draft_recovery_v1_' + %s + '_';
+          const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix));
+          return { count: keys.length, raw: keys.length === 1 ? localStorage.getItem(keys[0]) : null };
+        })()""" % json.dumps(fixture['note']['uuid']))
+        assert after_share == {'count': 1, 'raw': fixture['unsafe']}, after_share
+    await check('T53 Note recovery and working drafts survive restart/share', t53_note_recovery_and_working_drafts_survive_restart)
+
+    # ── T54: unsafe Snippet recovery and current working drafts use separate keys ──
+    async def t54_snippet_recovery_and_working_drafts_survive_restart():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const snippet = await call('create_shortcut', {
+            name: 'separate snippet drafts', value: 'saved snippet body',
+            description: '', links: '[]', obsidianNote: ''
+          });
+          const base = await call('get_content_snapshot', { kind: 'snippet', id: snippet.id });
+          const key = 'snippet_editor_draft_edit_v1_' + snippet.uuid;
+          const unsafe = JSON.stringify({
+            updatedAt: '2026-09-18T10:00:00.000Z',
+            snapshot: {
+              name: 'unsafe snippet draft', value: 'protected snippet recovery body',
+              description: '', links: []
+            },
+            baseline: {
+              kind: 'snippet', id: snippet.id, uuid: snippet.uuid,
+              revision: base.record.revision, profileId: 'foreign-snippet-profile'
+            },
+            originalSnapshot: base
+          });
+          localStorage.setItem(key, unsafe);
+          return { snippet, key, unsafe };
+        })()""", await_promise=True)
+
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'separate snippet drafts')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'separate snippet drafts').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Open current').click()")
+        await wait_until(cdp, "!!document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          input.value = 'restart-safe current snippet edit';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        separated = await cdp.eval("""(() => {
+          const normalKey = %s;
+          const recoveryPrefix = 'snippet_editor_draft_recovery_v1_' + %s + '_';
+          const recoveryKeys = Object.keys(localStorage).filter(key => key.startsWith(recoveryPrefix));
+          return {
+            working: JSON.parse(localStorage.getItem(normalKey) || 'null')?.snapshot?.value,
+            recoveryCount: recoveryKeys.length,
+            recoveryRaw: recoveryKeys.length === 1 ? localStorage.getItem(recoveryKeys[0]) : null
+          };
+        })()""" % (json.dumps(fixture['key']), json.dumps(fixture['snippet']['uuid'])))
+        assert separated == {
+            'working': 'restart-safe current snippet edit',
+            'recoveryCount': 1,
+            'recoveryRaw': fixture['unsafe'],
+        }, separated
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'separate snippet drafts')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'separate snippet drafts').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Unsaved edit draft'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Restore').click()")
+        await wait_until(cdp, "document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')?.value === 'restart-safe current snippet edit'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-overlay .modal-actions button')].find(x => x.textContent.trim() === 'Cancel').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.modal h3')].at(-1)?.textContent === 'Discard unsaved changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!document.querySelector('.modal-overlay')", timeout=5)
+
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'separate snippet drafts').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Draft recovery required'", timeout=5)
+        recovery_text = await cdp.eval("document.querySelector('.modal-body')?.textContent || ''")
+        assert 'protected snippet recovery body' in recovery_text, recovery_text
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard draft').click()")
+        await wait_until(cdp, "!!document.querySelector('.modal-overlay textarea[placeholder^=\"Value\"]')", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('.modal-overlay textarea[placeholder^="Value"]');
+          input.value = 'ordinary snippet edit after disposal';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        after_disposal = await cdp.eval("""(() => ({
+          working: JSON.parse(localStorage.getItem(%s) || 'null')?.snapshot?.value,
+          recoveries: Object.keys(localStorage).filter(key => key.startsWith(
+            'snippet_editor_draft_recovery_v1_' + %s + '_')).length
+        }))()""" % (json.dumps(fixture['key']), json.dumps(fixture['snippet']['uuid'])))
+        assert after_disposal == {
+            'working': 'ordinary snippet edit after disposal',
+            'recoveries': 0,
+        }, after_disposal
+    await check('T54 Snippet recovery and working drafts survive restart/disposal', t54_snippet_recovery_and_working_drafts_survive_restart)
+
+    # ── T55: failed/pending Note navigation never detaches the current editor ──
+    async def t55_note_navigation_keeps_current_editor_coherent():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const first = await call('create_note', {
+            folderId: 1, title: 'navigation coherent A', content: 'coherent base A'
+          });
+          const second = await call('create_note', {
+            folderId: 1, title: 'navigation coherent B', content: 'coherent base B'
+          });
+          const secondBase = await call('get_content_snapshot', { kind: 'note', id: second.id });
+          await call('update_note', {
+            id: second.id, title: second.title, content: second.content,
+            isPinned: true, expectedRevision: secondBase.record.revision
+          });
+          return { first, second };
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'navigation coherent A')", timeout=5)
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .pinned-chip-label')].some(x => x.textContent.trim() === 'navigation coherent B')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'navigation coherent A').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__pendingNavigationReadStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'get_content_snapshot' && Number(args.id) === %d
+                && !window.__pendingNavigationReadStarted) {
+              window.__pendingNavigationReadStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolvePendingNavigationRead = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterPendingNavigation = () => {
+            window.__TAURI__.core.invoke = invoke;
+          };
+          [...document.querySelectorAll('#panel-notes .pinned-chip')]
+            .find(x => x.textContent.includes('navigation coherent B')).click();
+        })()""" % fixture['second']['id'])
+        await wait_until(cdp, "window.__pendingNavigationReadStarted === true", timeout=5)
+        during = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          let error = '';
+          try {
+            input.value = 'typed while destination loads';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          } catch (err) { error = String(err); }
+          return { title: document.querySelector('#panel-notes .note-title-input')?.value, error };
+        })()""")
+        await cdp.eval("window.__resolvePendingNavigationRead()", await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'navigation coherent A'", timeout=5)
+        after_pending = await cdp.eval("""(() => ({
+          title: document.querySelector('#panel-notes .note-title-input')?.value,
+          content: document.querySelector('#panel-notes .note-content-input')?.value,
+          draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + %s) || 'null')?.snapshot?.content
+        }))()""" % json.dumps(fixture['first']['uuid']))
+        assert during == {'title': 'navigation coherent A', 'error': ''}, during
+        assert after_pending == {
+            'title': 'navigation coherent A',
+            'content': 'typed while destination loads',
+            'draft': 'typed while destination loads',
+        }, after_pending
+
+        await cdp.eval("""(async () => {
+          window.__restoreInvokeAfterPendingNavigation?.();
+          delete window.__restoreInvokeAfterPendingNavigation;
+          delete window.__resolvePendingNavigationRead;
+          const call = window.__TAURI__.core.invoke;
+          const snapshot = await call('get_content_snapshot', { kind: 'note', id: %d });
+          await call('delete_note', {
+            id: %d, expectedRevision: snapshot.record.revision
+          });
+          const back = [...document.querySelectorAll('#panel-notes button')]
+            .find(x => x.textContent.trim() === '← Back');
+          back.click();
+        })()""" % (fixture['second']['id'], fixture['second']['id']), await_promise=True)
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'navigation coherent A').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .pinned-chip')].find(x => x.textContent.includes('navigation coherent B')).click()")
+        await wait_until(cdp, "document.body.textContent.includes('Failed to open note')", timeout=5)
+        after_failure = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          let error = '';
+          try {
+            input.value = 'typed after failed destination';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          } catch (err) { error = String(err); }
+          return {
+            title: document.querySelector('#panel-notes .note-title-input')?.value,
+            content: input?.value,
+            error,
+            draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + %s) || 'null')?.snapshot?.content
+          };
+        })()""" % json.dumps(fixture['first']['uuid']))
+        assert after_failure == {
+            'title': 'navigation coherent A',
+            'content': 'typed after failed destination',
+            'error': '',
+            'draft': 'typed after failed destination',
+        }, after_failure
+    await check('T55 Note navigation keeps current editor coherent', t55_note_navigation_keeps_current_editor_coherent)
+
+    # ── T56: delayed/failed folder loads never detach the current Note editor ──
+    async def t56_note_folder_navigation_keeps_current_editor_coherent():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const folder = await call('create_note_folder', {
+            name: 'Deferred folder destination', sortOrder: 80, parentId: null
+          });
+          const first = await call('create_note', {
+            folderId: 1, title: 'folder navigation coherent A', content: 'folder coherent base A'
+          });
+          await call('create_note', {
+            folderId: folder.id, title: 'folder navigation destination B', content: 'folder coherent base B'
+          });
+          return { folder, first };
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'folder navigation coherent A')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'folder navigation coherent A').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__folderNavigationReadStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'list_notes' && Number(args.folderId) === %d
+                && !window.__folderNavigationReadStarted) {
+              window.__folderNavigationReadStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__resolveFolderNavigationRead = async () => {
+                  try { resolve(await invoke(command, args)); } catch (err) { reject(err); }
+                };
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterFolderNavigation = () => {
+            window.__TAURI__.core.invoke = invoke;
+          };
+          [...document.querySelectorAll('#panel-notes .folder-name')]
+            .find(x => x.textContent.trim() === 'Deferred folder destination').click();
+        })()""" % fixture['folder']['id'])
+        await wait_until(cdp, "window.__folderNavigationReadStarted === true", timeout=5)
+        during = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          let error = '';
+          try {
+            input.value = 'typed while folder loads';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          } catch (err) { error = String(err); }
+          return {
+            title: document.querySelector('#panel-notes .note-title-input')?.value,
+            activeFolder: document.querySelector('#panel-notes .notes-folder-item.active .folder-name')?.textContent.trim(),
+            error
+          };
+        })()""")
+        await cdp.eval("window.__resolveFolderNavigationRead()", await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'folder navigation coherent A'", timeout=5)
+        after_pending = await cdp.eval("""(() => ({
+          title: document.querySelector('#panel-notes .note-title-input')?.value,
+          content: document.querySelector('#panel-notes .note-content-input')?.value,
+          activeFolder: document.querySelector('#panel-notes .notes-folder-item.active .folder-name')?.textContent.trim(),
+          draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + %s) || 'null')?.snapshot?.content
+        }))()""" % json.dumps(fixture['first']['uuid']))
+        assert during == {
+            'title': 'folder navigation coherent A',
+            'activeFolder': 'Inbox',
+            'error': '',
+        }, during
+        assert after_pending == {
+            'title': 'folder navigation coherent A',
+            'content': 'typed while folder loads',
+            'activeFolder': 'Inbox',
+            'draft': 'typed while folder loads',
+        }, after_pending
+
+        await cdp.eval("""(() => {
+          window.__restoreInvokeAfterFolderNavigation?.();
+          delete window.__restoreInvokeAfterFolderNavigation;
+          delete window.__resolveFolderNavigationRead;
+          [...document.querySelectorAll('#panel-notes .note-actions button')]
+            .find(x => x.textContent.trim() === 'Cancel').click();
+        })()""")
+        await wait_until(cdp, "document.querySelector('.modal h3')?.textContent === 'Discard unsaved note changes?'", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent.trim() === 'Discard').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .notes-list')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'folder navigation coherent A').click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-notes .note-preview')", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent.trim() === 'Edit').click()")
+
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__failedFolderNavigationReadStarted = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'list_notes' && Number(args.folderId) === %d
+                && !window.__failedFolderNavigationReadStarted) {
+              window.__failedFolderNavigationReadStarted = true;
+              return new Promise((resolve, reject) => {
+                window.__rejectFolderNavigationRead = () => reject(new Error('controlled folder read failure'));
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterFailedFolderNavigation = () => {
+            window.__TAURI__.core.invoke = invoke;
+          };
+          [...document.querySelectorAll('#panel-notes .folder-name')]
+            .find(x => x.textContent.trim() === 'Deferred folder destination').click();
+        })()""" % fixture['folder']['id'])
+        await wait_until(cdp, "window.__failedFolderNavigationReadStarted === true", timeout=5)
+        await cdp.eval("window.__rejectFolderNavigationRead()", await_promise=True)
+        await wait_until(cdp, "document.body.textContent.includes('Failed to load notes')", timeout=5)
+        after_failure = await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          let error = '';
+          try {
+            input.value = 'typed after failed folder load';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          } catch (err) { error = String(err); }
+          window.__restoreInvokeAfterFailedFolderNavigation?.();
+          delete window.__restoreInvokeAfterFailedFolderNavigation;
+          delete window.__rejectFolderNavigationRead;
+          return {
+            title: document.querySelector('#panel-notes .note-title-input')?.value,
+            content: input?.value,
+            activeFolder: document.querySelector('#panel-notes .notes-folder-item.active .folder-name')?.textContent.trim(),
+            error,
+            draft: JSON.parse(localStorage.getItem('note_editor_draft_edit_v1_' + %s) || 'null')?.snapshot?.content
+          };
+        })()""" % json.dumps(fixture['first']['uuid']))
+        assert after_failure == {
+            'title': 'folder navigation coherent A',
+            'content': 'typed after failed folder load',
+            'activeFolder': 'Inbox',
+            'error': '',
+            'draft': 'typed after failed folder load',
+        }, after_failure
+    await check('T56 Note folder navigation keeps current editor coherent', t56_note_folder_navigation_keeps_current_editor_coherent)
+
+    # ── T57: Tasks keep one atomic aggregate through stale open and autosave ──
+    async def t57_task_aggregate_stale_open_retry_and_dirty_render_guards():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'task aggregate stale list', categoryId: null, statusId: null
+          });
+          await call('create_task_checkbox', {
+            taskId: task.id, parentId: null, text: 'aggregate checkbox',
+            expectedRevision: task.snapshots[0].record.revision
+          });
+          return task;
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task aggregate stale list'))", timeout=5)
+
+        # The rendered list is now stale. Opening must use the atomic snapshot model,
+        # not pair this old title with a new revision.
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'task', id: %d });
+          await call('update_task', {
+            id: %d, title: 'task aggregate external title', categoryId: null,
+            statusId: null, isPinned: false, bgColor: null, trackerUrl: null,
+            notesMd: '', expectedRevision: base.record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+        })()""" % (fixture['id'], fixture['id']), await_promise=True)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task aggregate stale list')).click()")
+        await wait_until(cdp, "document.querySelector('#panel-tasks .task-editor-title')?.value === 'task aggregate external title'", timeout=5)
+
+        # A failed autosave must retain the real input, backing state, and original
+        # witness so the same edit can be retried.
+        await cdp.eval("""(() => {
+          window.__mockContentGuardLog = [];
+          window.__mockFailContentBackup = true;
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.value = 'task aggregate retry title';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "document.body.textContent.includes('Recovery backup failed')", timeout=5)
+        failed = await cdp.eval("""(() => {
+          const task = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .find(x => Number(x.id) === %d);
+          const draft = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          const guard = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(x => x.command === 'update_task');
+          return {
+            stored: task?.title,
+            input: document.querySelector('#panel-tasks .task-editor-title')?.value,
+            draft: draft?.snapshot?.model?.title,
+            expected: !!guard?.args?.expectedRevision,
+            persistent: document.querySelector('#panel-tasks .task-editor-conflict')?.textContent || ''
+          };
+        })()""" % (fixture['id'], json.dumps(fixture['uuid'])))
+        assert failed['stored'] == 'task aggregate external title', failed
+        assert failed['input'] == 'task aggregate retry title' and failed['draft'] == 'task aggregate retry title', failed
+        assert failed['expected'] is True and 'Recovery backup failed' in failed['persistent'], failed
+
+        await cdp.eval("""(() => {
+          delete window.__mockFailContentBackup;
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "JSON.parse(localStorage.getItem('mock.tasks') || '[]').find(x => Number(x.id) === %d)?.title === 'task aggregate retry title'" % fixture['id'], timeout=5)
+
+        # Later typing while a save is pending must remain dirty, and every local
+        # render/event path must leave that exact DOM node and caret intact.
+        await cdp.eval("""(() => {
+          window.__mockContentDelayMs = 120;
+          const title = document.querySelector('#panel-tasks .task-editor-title');
+          title.value = 'task aggregate first save';
+          title.dispatchEvent(new Event('input', { bubbles: true }));
+          title.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await asyncio.sleep(0.03)
+        await cdp.eval("""(() => {
+          const notes = document.querySelector('#panel-tasks .task-editor-notes');
+          notes.value = 'task aggregate second save';
+          notes.dispatchEvent(new Event('input', { bubbles: true }));
+          notes.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await asyncio.sleep(0.13)
+        await cdp.eval("""(() => {
+          const notes = document.querySelector('#panel-tasks .task-editor-notes');
+          notes.value = 'task aggregate later notes';
+          notes.dispatchEvent(new Event('input', { bubbles: true }));
+          notes.focus();
+          notes.setSelectionRange(6, 6);
+          window.__taskDirtyNode = notes;
+          window.dispatchEvent(new CustomEvent('agent:content-changed', {
+            detail: { kind: 'task', uuid: %s }
+          }));
+          document.querySelector('#tasks-layout-two')?.click();
+        })()""" % json.dumps(fixture['uuid']))
+        await asyncio.sleep(0.15)
+        dirty = await cdp.eval("""(() => {
+          delete window.__mockContentDelayMs;
+          const notes = document.querySelector('#panel-tasks .task-editor-notes');
+          const draft = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          return {
+            sameNode: notes === window.__taskDirtyNode,
+            value: notes?.value,
+            caret: notes?.selectionStart,
+            focused: document.activeElement === notes,
+            draft: draft?.snapshot?.model?.notes_md,
+            conflict: document.querySelector('#panel-tasks .task-editor-conflict')?.textContent || ''
+          };
+        })()""" % json.dumps(fixture['uuid']))
+        assert dirty['sameNode'] is True and dirty['value'] == 'task aggregate later notes', dirty
+        assert dirty['caret'] == 6 and dirty['focused'] is True, dirty
+        assert dirty['draft'] == 'task aggregate later notes' and dirty['conflict'], dirty
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T57 Task aggregate stale-open/retry/render guards', t57_task_aggregate_stale_open_retry_and_dirty_render_guards)
+
+    # ── T58: task child/link UI and built-in AI use owning task guards ──
+    async def t58_task_children_links_and_ai_use_aggregate_guards():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'guarded task aggregate', categoryId: null, statusId: null
+          });
+          let revision = task.snapshots[0].record.revision;
+          const first = await call('create_task_checkbox', {
+            taskId: task.id, parentId: null, text: 'guarded first', expectedRevision: revision
+          });
+          revision = first.snapshots[0].record.revision;
+          const second = await call('create_task_checkbox', {
+            taskId: task.id, parentId: null, text: 'guarded second', expectedRevision: revision
+          });
+          revision = second.snapshots[0].record.revision;
+          const link = await call('create_task_link', {
+            taskId: task.id, url: 'https://example.com/base', label: 'base', expectedRevision: revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          window.__mockContentGuardLog = [];
+          return { task, first, second, link };
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('guarded task aggregate'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('guarded task aggregate')).click()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .tcb-item').length >= 2 && !!document.querySelector('#panel-tasks .task-editor-link-row')", timeout=5)
+
+        # Failed text save blocks Enter's dependent create; retry remains possible.
+        await cdp.eval("""(() => {
+          window.__mockFailContentBackup = true;
+          const row = document.querySelector('#panel-tasks .tcb-item');
+          const text = row.querySelector('.tcb-text[contenteditable=true]');
+          text.textContent = 'guarded first retry';
+          text.dispatchEvent(new Event('input', { bubbles: true }));
+          text.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        })()""")
+        await asyncio.sleep(0.15)
+        failed_count = await cdp.eval("JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]').filter(x => Number(x.task_id) === %d && x.sync_status !== 'deleted').length" % fixture['task']['id'])
+        assert failed_count == 2, failed_count
+        await cdp.eval("""(() => {
+          delete window.__mockFailContentBackup;
+          const text = document.querySelector('#panel-tasks .tcb-item .tcb-text[contenteditable=true]');
+          text.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]').some(x => x.text === 'guarded first retry')", timeout=5)
+
+        await cdp.eval("""(() => {
+          const row = document.querySelector('#panel-tasks .tcb-item');
+          row.querySelector('input[type=checkbox]').click();
+          const link = document.querySelector('#panel-tasks .task-editor-link-row');
+          const url = link.querySelector('.url-in');
+          url.value = 'https://example.com/guarded';
+          url.dispatchEvent(new Event('input', { bubbles: true }));
+          url.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await asyncio.sleep(0.2)
+
+        ai = await cdp.eval("""(async () => {
+          const { executeAiCommands } = await import('./tabs/ai/ai-dispatcher.js');
+          const added = await executeAiCommands([{ name:'add_task_checkbox', args:{
+            task_uuid:%s, text:'AI guarded child'
+          }}]);
+          const completed = await executeAiCommands([{ name:'complete_task_checkbox', args:{
+            task_uuid:%s, checkbox_query:'AI guarded child'
+          }}]);
+          const relevant = (window.__mockContentGuardLog || []).filter(x => [
+            'update_task_checkbox','create_task_checkbox','update_task_link'
+          ].includes(x.command));
+          return {
+            added: added[0]?.status,
+            completed: completed[0]?.status,
+            guarded: relevant.length >= 5 && relevant.every(x => !!x.args.expectedRevision),
+            revisions: relevant.map(x => x.args.expectedRevision),
+            storedLink: JSON.parse(localStorage.getItem('mock.task_links') || '[]')
+              .find(x => Number(x.id) === %d)?.url
+          };
+        })()""" % (json.dumps(fixture['task']['uuid']), json.dumps(fixture['task']['uuid']), fixture['link']['id']), await_promise=True)
+        assert ai['added'] == 'executed' and ai['completed'] == 'executed', ai
+        assert ai['guarded'] is True and len(set(ai['revisions'])) >= 3, ai
+        assert ai['storedLink'] == 'https://example.com/guarded', ai
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T58 Task child/link/AI mutations use aggregate guards', t58_task_children_links_and_ai_use_aggregate_guards)
+
+    # ── T59: task drafts keep original witnesses and unsafe sources separate ──
+    async def t59_task_draft_restart_and_profile_mismatch_safety():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const stale = await call('create_task', {
+            title: 'task draft original base', categoryId: null, statusId: null
+          });
+          const original = await call('get_content_snapshot', { kind: 'task', id: stale.id });
+          const draftSnapshot = structuredClone(original);
+          draftSnapshot.model.title = 'task draft restored title';
+          draftSnapshot.model.notes_md = 'task draft restored notes';
+          localStorage.setItem('task_editor_draft_edit_v1_' + stale.uuid, JSON.stringify({
+            updatedAt: new Date().toISOString(),
+            snapshot: {
+              model: draftSnapshot.model,
+              checkboxes: draftSnapshot.checkboxes,
+              links: draftSnapshot.links
+            },
+            baseline: {
+              kind: 'task', id: stale.id, uuid: stale.uuid,
+              revision: original.record.revision, profileId: original.profile_id
+            },
+            originalSnapshot: original
+          }));
+          await call('update_task', {
+            id: stale.id, title: 'task draft external winner', categoryId: null,
+            statusId: null, isPinned: false, bgColor: null, trackerUrl: null,
+            notesMd: '', expectedRevision: original.record.revision
+          });
+
+          const unsafe = await call('create_task', {
+            title: 'task profile mismatch current', categoryId: null, statusId: null
+          });
+          const unsafeBase = await call('get_content_snapshot', { kind: 'task', id: unsafe.id });
+          const unsafeWorking = {
+            model: { ...structuredClone(unsafeBase.model), title: 'foreign protected task draft' },
+            checkboxes: structuredClone(unsafeBase.checkboxes),
+            links: structuredClone(unsafeBase.links)
+          };
+          localStorage.setItem('task_editor_draft_edit_v1_' + unsafe.uuid, JSON.stringify({
+            updatedAt: new Date().toISOString(), snapshot: unsafeWorking,
+            baseline: {
+              kind: 'task', id: unsafe.id, uuid: unsafe.uuid,
+              revision: unsafeBase.record.revision, profileId: 'foreign-profile'
+            },
+            originalSnapshot: unsafeBase
+          }));
+          await window.__mockSetTrustedWrites(true);
+          return { stale, unsafe, originalRevision: original.record.revision };
+        })()""", await_promise=True)
+
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task draft restored title'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task draft restored title')).click()")
+        await wait_until(cdp, "document.querySelector('#panel-tasks .task-editor-title')?.value === 'task draft restored title'", timeout=5)
+        await cdp.eval("""(() => {
+          window.__mockContentGuardLog = [];
+          document.querySelector('#panel-tasks .task-editor-title')
+            .dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "document.querySelector('#panel-tasks .task-editor-conflict')?.textContent.includes('Record changed')", timeout=5)
+        stale_result = await cdp.eval("""(() => {
+          const draft = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          const stored = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .find(x => Number(x.id) === %d);
+          const update = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(x => x.command === 'update_task');
+          return {
+            stored: stored?.title,
+            draft: draft?.snapshot?.model?.title,
+            original: draft?.originalSnapshot?.record?.revision,
+            expected: update?.args?.expectedRevision
+          };
+        })()""" % (json.dumps(fixture['stale']['uuid']), fixture['stale']['id']))
+        assert stale_result == {
+            'stored': 'task draft external winner',
+            'draft': 'task draft restored title',
+            'original': fixture['originalRevision'],
+            'expected': fixture['originalRevision'],
+        }, stale_result
+
+        # Start a fresh editor session. The mismatched draft must remain under an
+        # independent recovery key while current-profile typing uses the normal key.
+        await cdp.eval("localStorage.removeItem('task_editor_draft_edit_v1_' + %s)" % json.dumps(fixture['stale']['uuid']))
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task profile mismatch current'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task profile mismatch current')).click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks button')].some(x => x.textContent.trim() === 'Recover as new task')", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.value = 'current profile independent draft';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        independent = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage);
+          const current = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          return {
+            current: current?.snapshot?.model?.title,
+            recovery: keys.filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length
+          };
+        })()""" % (json.dumps(fixture['unsafe']['uuid']), json.dumps(fixture['unsafe']['uuid'])))
+        assert independent == {'current': 'current profile independent draft', 'recovery': 1}, independent
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks button')].find(x => x.textContent.trim() === 'Discard protected draft').click()")
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.value = 'current draft after protected discard';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        discarded = await cdp.eval("""(() => {
+          const keys = Object.keys(localStorage);
+          const current = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          return {
+            value: document.querySelector('#panel-tasks .task-editor-title')?.value,
+            current: current?.snapshot?.model?.title,
+            recovery: keys.filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length
+          };
+        })()""" % (json.dumps(fixture['unsafe']['uuid']), json.dumps(fixture['unsafe']['uuid'])))
+        assert discarded == {
+            'value': 'current draft after protected discard',
+            'current': 'current draft after protected discard',
+            'recovery': 0,
+        }, discarded
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T59 Task draft restart/profile mismatch safety', t59_task_draft_restart_and_profile_mismatch_safety)
+
+    # ── T60: task DnD freezes the displayed multi-record witnesses ──
+    async def t60_task_dnd_conflict_keeps_display_and_reports_witness():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const first = await call('create_task', {
+            title: 'task reorder witness A', categoryId: null, statusId: null
+          });
+          const second = await call('create_task', {
+            title: 'task reorder witness B', categoryId: null, statusId: null
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { first, second };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task reorder witness B'))", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          let injected = false;
+          window.__mockContentGuardLog = [];
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'reorder_tasks' && !injected) {
+              injected = true;
+              const changedId = args.ids[0];
+              const base = await invoke('get_content_snapshot', { kind: 'task', id: changedId });
+              await invoke('update_task', {
+                id: changedId, title: base.model.title + ' external',
+                categoryId: base.model.category_id, statusId: base.model.status_id,
+                isPinned: !!base.model.is_pinned, bgColor: base.model.bg_color,
+                trackerUrl: base.model.tracker_url, notesMd: base.model.notes_md || '',
+                expectedRevision: base.record.revision
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__restoreInvokeAfterTaskReorder = () => { window.__TAURI__.core.invoke = invoke; };
+        })()""")
+        before = await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].map(x => x.textContent.trim())")
+        await cdp.eval("""(async () => {
+          const cards = [...document.querySelectorAll('#panel-tasks .task-card')];
+          const from = cards.find(card => card.querySelector('.task-title')?.textContent.includes('task reorder witness B'));
+          const to = cards.find(card => card.querySelector('.task-title')?.textContent.includes('task reorder witness A'));
+          const handle = from.querySelector('.task-drag-handle[data-drag-kind="card"]');
+          const fr = handle.getBoundingClientRect();
+          const tr = to.getBoundingClientRect();
+          const emit = (target, type, x, y, buttons = 1) => target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 60, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(handle, 'pointerdown', fr.left + fr.width / 2, fr.top + fr.height / 2);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointermove', tr.left + 8, tr.top + 3);
+          await new Promise(resolve => setTimeout(resolve, 30));
+          emit(document, 'pointerup', tr.left + 8, tr.top + 3, 0);
+        })()""")
+        await wait_until(cdp, "document.body.textContent.includes('Record changed or editor has no original revision')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const call = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(entry => entry.command === 'reorder_tasks');
+          const ids = call?.args?.ids || [];
+          const revisions = call?.args?.expectedRevisions || [];
+          const source = [...document.querySelectorAll('#panel-tasks .task-card')]
+            .find(card => card.querySelector('.task-title')?.textContent.includes('task reorder witness B'));
+          window.__restoreInvokeAfterTaskReorder?.();
+          delete window.__restoreInvokeAfterTaskReorder;
+          return {
+            ids: ids.length,
+            revisions: revisions.length,
+            exact: ids.length >= 2 && revisions.length === ids.length
+              && ids.every(id => revisions.some(item => Number(item.id) === Number(id) && !!item.revision)),
+            order: [...document.querySelectorAll('#panel-tasks .task-title')].map(x => x.textContent.trim()),
+            persistent: source?.querySelector('.task-editor-conflict')?.textContent || ''
+          };
+        })()""")
+        assert result['ids'] == result['revisions'] and result['exact'] is True, result
+        assert result['order'] == before, result
+        assert 'Record changed or editor has no original revision' in result['persistent'], result
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T60 Task DnD conflict keeps displayed guarded order', t60_task_dnd_conflict_keeps_display_and_reports_witness)
+
+    # ── T61: child commit advances only its checked aggregate baseline ──
+    async def t61_task_dirty_parent_child_commit_then_external_conflict():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'task dirty parent child guard', categoryId: null, statusId: null
+          });
+          const child = await call('create_task_checkbox', {
+            taskId: task.id, parentId: null, text: 'child advances aggregate',
+            expectedRevision: task.snapshots[0].record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { task, child };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task dirty parent child guard'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task dirty parent child guard')).click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-tasks .task-editor-notes') && !!document.querySelector('#panel-tasks .task-card.expanded .tcb-item input[type=checkbox]')", timeout=5)
+        await cdp.eval("""(() => {
+          const notes = document.querySelector('#panel-tasks .task-editor-notes');
+          notes.value = 'dirty parent survives child commit';
+          notes.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('#panel-tasks .task-card.expanded .tcb-item input[type=checkbox]').click();
+        })()""")
+        await wait_until(cdp, "JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]').find(x => Number(x.id) === %d)?.is_checked === true" % fixture['child']['id'], timeout=5)
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const latest = await call('get_content_snapshot', { kind: 'task', id: %d });
+          await call('update_task', {
+            id: %d, title: 'task external after child', categoryId: null,
+            statusId: null, isPinned: false, bgColor: null, trackerUrl: null,
+            notesMd: '', expectedRevision: latest.record.revision
+          });
+          window.__mockContentGuardLog = [];
+          document.querySelector('#panel-tasks .task-editor-notes')
+            .dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""" % (fixture['task']['id'], fixture['task']['id']), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-tasks .task-editor-conflict')?.textContent.includes('Record changed')", timeout=5)
+        result = await cdp.eval("""(() => {
+          const stored = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .find(x => Number(x.id) === %d);
+          const draft = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          const writes = (window.__mockContentGuardLog || []).filter(x => x.command === 'update_task');
+          return {
+            title: stored?.title,
+            notes: stored?.notes_md,
+            draft: draft?.snapshot?.model?.notes_md,
+            guarded: writes.length === 1 && !!writes[0].args.expectedRevision
+          };
+        })()""" % (fixture['task']['id'], json.dumps(fixture['task']['uuid'])))
+        assert result == {
+            'title': 'task external after child',
+            'notes': '',
+            'draft': 'dirty parent survives child commit',
+            'guarded': True,
+        }, result
+        await cdp.eval("window.__mockSetTrustedWrites(false)")
+    await check('T61 Task dirty parent/child/external conflict', t61_task_dirty_parent_child_commit_then_external_conflict)
+
+    # ── T62: a force-refresh that began while clean must not replace the
+    # aggregate entry after an autosave and newer typing started.
+    async def t62_task_refresh_overlap_keeps_newer_draft_and_entry():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'task refresh overlap', categoryId: null, statusId: null
+          });
+          await window.__mockSetTrustedWrites(true);
+          return task;
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task refresh overlap'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task refresh overlap')).click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-tasks .task-editor-title')", timeout=5)
+        await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          const invoke = window.__TAURI__.core.invoke;
+          const taskId = %d;
+          window.__taskOverlap = {
+            editing,
+            invoke,
+            before: editing.taskEntry(taskId),
+            releaseRead: null,
+            releaseSave: null,
+          };
+          let holdRead = true;
+          let holdSave = true;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'get_content_snapshot' && Number(args.id) === taskId && holdRead) {
+              holdRead = false;
+              const result = await invoke(command, args);
+              return await new Promise(resolve => { window.__taskOverlap.releaseRead = () => resolve(result); });
+            }
+            if (command === 'update_task' && Number(args.id) === taskId && holdSave) {
+              holdSave = false;
+              const result = await invoke(command, args);
+              return await new Promise(resolve => { window.__taskOverlap.releaseSave = () => resolve(result); });
+            }
+            return invoke(command, args);
+          };
+          window.__taskOverlap.refresh = editing.loadTaskAggregate({ id: taskId }, { force: true });
+        })()""" % fixture['id'], await_promise=True)
+        await wait_until(cdp, "typeof window.__taskOverlap?.releaseRead === 'function'", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.value = 'autosave value A';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "typeof window.__taskOverlap?.releaseSave === 'function'", timeout=5)
+        await cdp.eval("window.__taskOverlap.releaseRead()")
+        await cdp.eval("window.__taskOverlap.refresh", await_promise=True)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-tasks .task-editor-title');
+          input.value = 'newer unsaved value';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.__taskOverlap.releaseSave();
+        })()""")
+        await wait_until(cdp, "window.__taskOverlap.editing.taskEntry(%d)?.pendingCount === 0" % fixture['id'], timeout=5)
+        result = await cdp.eval("""(() => {
+          const state = window.__taskOverlap;
+          const entry = state.editing.taskEntry(%d);
+          const draft = JSON.parse(localStorage.getItem('task_editor_draft_edit_v1_' + %s) || 'null');
+          window.__TAURI__.core.invoke = state.invoke;
+          return {
+            sameEntry: entry === state.before,
+            current: document.querySelector('#panel-tasks .task-editor-title')?.value,
+            working: entry?.working?.model?.title,
+            dirty: entry?.dirtyKeys?.has('model.title') || false,
+            persisted: draft?.snapshot?.model?.title || null,
+            revisionChanged: entry?.baseline?.revision !== state.before?.baseline?.revision
+          };
+        })()""" % (fixture['id'], json.dumps(fixture['uuid'])))
+        assert result == {
+            'sameEntry': True,
+            'current': 'newer unsaved value',
+            'working': 'newer unsaved value',
+            'dirty': True,
+            'persisted': 'newer unsaved value',
+            'revisionChanged': False,
+        }, result
+    await check('T62 Task refresh overlap preserves newer draft identity', t62_task_refresh_overlap_keeps_newer_draft_and_entry)
+
+    # ── T63: deleting an empty checkbox subtree must reconcile dirty text
+    # overlays for the removed row and descendants.
+    async def t63_task_checkbox_delete_clears_removed_dirty_overlay():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'task checkbox dirty delete', categoryId: null, statusId: null
+          });
+          const parent = await call('create_task_checkbox', {
+            taskId: task.id, parentId: null, text: 'delete parent',
+            expectedRevision: task.snapshots[0].record.revision
+          });
+          const child = await call('create_task_checkbox', {
+            taskId: task.id, parentId: parent.id, text: 'delete child',
+            expectedRevision: parent.snapshots[0].record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { task, parent, child };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('task checkbox dirty delete'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('task checkbox dirty delete')).click()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-card.expanded .tcb-item').length === 2", timeout=5)
+        await cdp.eval("""(() => {
+          const rows = [...document.querySelectorAll('#panel-tasks .task-card.expanded .tcb-item')];
+          const parent = rows.find(row => Number(row.dataset.cbId) === %d).querySelector('.tcb-text');
+          const child = rows.find(row => Number(row.dataset.cbId) === %d).querySelector('.tcb-text');
+          child.textContent = 'dirty descendant text';
+          child.dispatchEvent(new Event('input', { bubbles: true }));
+          parent.textContent = '';
+          parent.dispatchEvent(new Event('input', { bubbles: true }));
+          parent.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, key: 'Backspace'
+          }));
+        })()""" % (fixture['parent']['id'], fixture['child']['id']))
+        await wait_until(cdp, "JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]').filter(x => Number(x.task_id) === %d && x.sync_status !== 'deleted').length === 0" % fixture['task']['id'], timeout=5)
+        result = await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          const entry = editing.taskEntry(%d);
+          return {
+            remaining: entry?.working?.checkboxes?.length,
+            dirty: editing.taskIsDirty(%d),
+            anyDirty: editing.anyTaskDirty(),
+            keys: [...(entry?.dirtyKeys || [])].sort()
+          };
+        })()""" % (fixture['task']['id'], fixture['task']['id']), await_promise=True)
+        assert result == {'remaining': 0, 'dirty': False, 'anyDirty': False, 'keys': []}, result
+        navigation_id = await cdp.eval("""(() => {
+          const card = [...document.querySelectorAll('#panel-tasks .task-card')]
+            .find(item => Number(item.dataset.taskId) !== %d);
+          card?.querySelector('.task-title')?.click();
+          return Number(card?.dataset.taskId);
+        })()""" % fixture['task']['id'])
+        await wait_until(cdp, "document.querySelector('#panel-tasks .task-card.expanded')?.dataset.taskId === '%d'" % navigation_id, timeout=5)
+    await check('T63 Task checkbox delete clears removed dirty overlays', t63_task_checkbox_delete_clears_removed_dirty_overlay)
+
+    # ── T64: every optimistic pointer route restores its original DOM
+    # placement when the guarded reorder is rejected.
+    async def t64_task_rejected_pointer_reorders_restore_dom_order():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          await call('set_setting', { key: 'tasks_collapsed_links_enabled', value: 'true' });
+          const first = await call('create_task', {
+            title: 'rejected route owner', categoryId: null, statusId: null
+          });
+          let base = first.snapshots[0];
+          await call('update_task', {
+            id: first.id, title: first.title, categoryId: null, statusId: null,
+            isPinned: true, bgColor: null, trackerUrl: null, notesMd: '',
+            expectedRevision: base.record.revision
+          });
+          base = await call('get_content_snapshot', { kind: 'task', id: first.id });
+          const cbA = await call('create_task_checkbox', {
+            taskId: first.id, parentId: null, text: 'rejected checkbox A',
+            expectedRevision: base.record.revision
+          });
+          const cbB = await call('create_task_checkbox', {
+            taskId: first.id, parentId: null, text: 'rejected checkbox B',
+            expectedRevision: cbA.snapshots[0].record.revision
+          });
+          const linkA = await call('create_task_link', {
+            taskId: first.id, url: 'https://example.com/rejected-a', label: 'Rejected A',
+            expectedRevision: cbB.snapshots[0].record.revision
+          });
+          const linkB = await call('create_task_link', {
+            taskId: first.id, url: 'https://example.com/rejected-b', label: 'Rejected B',
+            expectedRevision: linkA.snapshots[0].record.revision
+          });
+          const second = await call('create_task', {
+            title: 'rejected pinned peer', categoryId: null, statusId: null
+          });
+          await call('update_task', {
+            id: second.id, title: second.title, categoryId: null, statusId: null,
+            isPinned: true, bgColor: null, trackerUrl: null, notesMd: '',
+            expectedRevision: second.snapshots[0].record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { first, second, cbA, cbB, linkA, linkB };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks [data-task-id=\"%d\"] .tcb-item').length === 2" % fixture['first']['id'], timeout=5)
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks [data-task-id=\"%d\"] .task-link-chip[data-link-id]').length === 2" % fixture['first']['id'], timeout=5)
+
+        # Make the rendered owning aggregate stale after all three routes have
+        # captured their paired model/revision.
+        await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const base = await call('get_content_snapshot', { kind: 'task', id: %d });
+          await call('update_task', {
+            id: %d, title: base.model.title + ' external',
+            categoryId: base.model.category_id, statusId: base.model.status_id,
+            isPinned: !!base.model.is_pinned, bgColor: base.model.bg_color,
+            trackerUrl: base.model.tracker_url, notesMd: base.model.notes_md || '',
+            expectedRevision: base.record.revision
+          });
+          window.__mockContentGuardLog = [];
+        })()""" % (fixture['first']['id'], fixture['first']['id']), await_promise=True)
+
+        result = await cdp.eval("""(async () => {
+          const ownerId = %d;
+          const pointerDrag = async (source, target, pointerId) => {
+            const sr = source.getBoundingClientRect();
+            const tr = target.getBoundingClientRect();
+            const emit = (node, type, x, y, buttons = 1) => node.dispatchEvent(new PointerEvent(type, {
+              bubbles: true, cancelable: true, pointerId, pointerType: 'mouse',
+              button: 0, buttons, clientX: x, clientY: y
+            }));
+            emit(source, 'pointerdown', sr.left + sr.width / 2, sr.top + sr.height / 2);
+            await new Promise(resolve => setTimeout(resolve, 20));
+            emit(document, 'pointermove', tr.left + 2, tr.top + 2);
+            await new Promise(resolve => setTimeout(resolve, 20));
+            emit(document, 'pointerup', tr.left + 2, tr.top + 2, 0);
+            await new Promise(resolve => setTimeout(resolve, 80));
+          };
+          const owner = document.querySelector(`#panel-tasks .task-card[data-task-id="${ownerId}"]`);
+
+          const checkboxOrder = () => [...owner.querySelectorAll('.tcb-item')].map(row => Number(row.dataset.cbId));
+          const checkboxBefore = checkboxOrder();
+          const checkboxRows = [...owner.querySelectorAll('.tcb-item')];
+          await pointerDrag(
+            checkboxRows[1].querySelector('[data-drag-kind="checkbox"]'),
+            checkboxRows[0],
+            641
+          );
+          const checkboxAfter = checkboxOrder();
+
+          const pinnedStrip = document.querySelector('#panel-tasks #tasks-pinned');
+          const pinnedOrder = () => [...pinnedStrip.querySelectorAll(':scope > .tasks-pinned-chip')]
+            .map(chip => Number(chip.dataset.taskId));
+          const pinnedBefore = pinnedOrder();
+          const pinned = [...pinnedStrip.querySelectorAll(':scope > .tasks-pinned-chip')];
+          await pointerDrag(pinned[1], pinned[0], 642);
+          const pinnedAfter = pinnedOrder();
+
+          const shelf = owner.querySelector('.task-link-shelf');
+          const linkOrder = () => [...shelf.querySelectorAll(':scope > .task-link-chip[data-link-id]')]
+            .map(chip => Number(chip.dataset.linkId));
+          const linkBefore = linkOrder();
+          const links = [...shelf.querySelectorAll(':scope > .task-link-chip[data-link-id]')];
+          await pointerDrag(links[1], links[0], 643);
+          const linkAfter = linkOrder();
+
+          return {
+            checkboxBefore, checkboxAfter,
+            pinnedBefore, pinnedAfter,
+            linkBefore, linkAfter,
+            rejected: (window.__mockContentGuardLog || []).filter(entry => (
+              entry.command === 'reorder_task_checkboxes'
+              || entry.command === 'reorder_tasks'
+              || entry.command === 'reorder_task_links'
+            )).length
+          };
+        })()""" % fixture['first']['id'], await_promise=True)
+        assert result['rejected'] == 3, result
+        assert result['checkboxAfter'] == result['checkboxBefore'], result
+        assert result['pinnedAfter'] == result['pinnedBefore'], result
+        assert result['linkAfter'] == result['linkBefore'], result
+    await check('T64 Rejected Task pointer reorders restore DOM order', t64_task_rejected_pointer_reorders_restore_dom_order)
+
+    # ── T65: a successful multi-task reorder must join every affected
+    # aggregate queue and adopt all committed snapshots while preserving typing.
+    async def t65_task_reorder_adopts_snapshots_during_concurrent_typing():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const first = await call('create_task', {
+            title: 'queued reorder draft owner', categoryId: null, statusId: null
+          });
+          const second = await call('create_task', {
+            title: 'queued reorder drag peer', categoryId: null, statusId: null
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { first, second };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('queued reorder draft owner'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('queued reorder draft owner')).click()")
+        await wait_until(cdp, "!!document.querySelector('#panel-tasks .task-editor-notes')", timeout=5)
+        await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          const invoke = window.__TAURI__.core.invoke;
+          window.__queuedTaskReorder = {
+            editing,
+            invoke,
+            release: null,
+            committedRevision: null,
+            beforeRevision: editing.taskEntry(%d)?.baseline?.revision,
+          };
+          let held = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'reorder_tasks' && !held) {
+              held = true;
+              const result = await invoke(command, args);
+              window.__queuedTaskReorder.committedRevision = result.snapshots
+                .find(snapshot => Number(snapshot.model.id) === %d)?.record?.revision;
+              return await new Promise(resolve => {
+                window.__queuedTaskReorder.release = () => resolve(result);
+              });
+            }
+            return invoke(command, args);
+          };
+          window.__mockContentGuardLog = [];
+        })()""" % (fixture['first']['id'], fixture['first']['id']), await_promise=True)
+        await cdp.eval("""(async () => {
+          const cards = [...document.querySelectorAll('#panel-tasks .task-card')];
+          const source = cards.find(card => card.querySelector('.task-title')?.textContent.includes('queued reorder drag peer'));
+          const target = cards.find(card => card.querySelector('.task-title')?.textContent.includes('queued reorder draft owner'));
+          const handle = source.querySelector('[data-drag-kind="card"]');
+          const sr = handle.getBoundingClientRect();
+          const tr = target.getBoundingClientRect();
+          const emit = (node, type, x, y, buttons = 1) => node.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 651, pointerType: 'mouse',
+            button: 0, buttons, clientX: x, clientY: y
+          }));
+          emit(handle, 'pointerdown', sr.left + 2, sr.top + 2);
+          emit(document, 'pointermove', tr.left + 4, tr.top + 2);
+          emit(document, 'pointerup', tr.left + 4, tr.top + 2, 0);
+        })()""", await_promise=True)
+        await wait_until(cdp, "typeof window.__queuedTaskReorder?.release === 'function'", timeout=5)
+        await cdp.eval("""(() => {
+          const notes = document.querySelector('#panel-tasks .task-editor-notes');
+          notes.value = 'draft typed while reorder awaited';
+          notes.dispatchEvent(new Event('input', { bubbles: true }));
+          window.__queuedTaskReorder.release();
+        })()""")
+        await wait_until(cdp, "window.__queuedTaskReorder.editing.taskEntry(%d)?.pendingCount === 0" % fixture['first']['id'], timeout=5)
+        await cdp.eval("""(() => {
+          const state = window.__queuedTaskReorder;
+          state.baselineAdoptedBeforeSave = state.editing.taskEntry(%d)?.baseline?.revision
+            === state.committedRevision;
+        })()""" % fixture['first']['id'])
+        await cdp.eval("""(() => {
+          document.querySelector('#panel-tasks .task-editor-notes')
+            .dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        })()""")
+        await wait_until(cdp, "window.__queuedTaskReorder.editing.taskEntry(%d)?.pendingCount === 0" % fixture['first']['id'], timeout=5)
+        result = await cdp.eval("""(() => {
+          const state = window.__queuedTaskReorder;
+          const entry = state.editing.taskEntry(%d);
+          const stored = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .find(task => Number(task.id) === %d);
+          const update = [...(window.__mockContentGuardLog || [])]
+            .reverse().find(item => item.command === 'update_task' && Number(item.args.id) === %d);
+          window.__TAURI__.core.invoke = state.invoke;
+          return {
+            committedAdvanced: state.committedRevision !== state.beforeRevision,
+            baselineAdopted: state.baselineAdoptedBeforeSave,
+            expectedUsed: update?.args?.expectedRevision === state.committedRevision,
+            storedNotes: stored?.notes_md,
+            dirty: entry?.dirtyKeys?.size || 0,
+          };
+        })()""" % (fixture['first']['id'], fixture['first']['id'], fixture['first']['id']))
+        assert result == {
+            'committedAdvanced': True,
+            'baselineAdopted': True,
+            'expectedUsed': True,
+            'storedNotes': 'draft typed while reorder awaited',
+            'dirty': 0,
+        }, result
+    await check('T65 Task reorder adopts snapshots during concurrent typing', t65_task_reorder_adopts_snapshots_during_concurrent_typing)
+
+    # ── T66: once recovery creates a target, a later failure must keep
+    # reachable retry/discard controls and retry the same stable target.
+    async def t66_task_partial_recovery_retries_same_visible_target():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const source = await call('create_task', {
+            title: 'partial recovery source', categoryId: null, statusId: null
+          });
+          const base = await call('get_content_snapshot', { kind: 'task', id: source.id });
+          const working = {
+            model: {
+              ...structuredClone(base.model),
+              title: 'partial recovered copy',
+              notes_md: 'protected notes survive partial recovery',
+              is_pinned: true,
+            },
+            checkboxes: structuredClone(base.checkboxes),
+            links: structuredClone(base.links),
+          };
+          localStorage.setItem('task_editor_draft_edit_v1_' + source.uuid, JSON.stringify({
+            updatedAt: new Date().toISOString(), snapshot: working,
+            baseline: {
+              kind: 'task', id: source.id, uuid: source.uuid,
+              revision: base.record.revision, profileId: 'foreign-recovery-profile'
+            },
+            originalSnapshot: base
+          }));
+          await window.__mockSetTrustedWrites(true);
+          return source;
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('partial recovery source'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('partial recovery source')).click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks button')].some(x => x.textContent.trim() === 'Recover as new task')", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          let failed = false;
+          window.__partialRecoveryInvoke = invoke;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'update_task' && Number(args.id) !== %d && !failed) {
+              failed = true;
+              throw { code: 'forced', message: 'forced recovery update failure' };
+            }
+            return invoke(command, args);
+          };
+        })()""" % fixture['id'])
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks button')].find(x => x.textContent.trim() === 'Recover as new task').click()")
+        await asyncio.sleep(0.2)
+        partial = await cdp.eval("""(() => {
+          const buttons = [...document.querySelectorAll('#panel-tasks button')].map(x => x.textContent.trim());
+          const tasks = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .filter(x => x.sync_status !== 'deleted');
+          return {
+            retry: buttons.includes('Retry partial recovery'),
+            discard: buttons.includes('Discard partial copy'),
+            copies: tasks.filter(x => x.title === 'partial recovered copy').length,
+            progress: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length,
+            protectedSources: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length,
+          };
+        })()""" % json.dumps(fixture['uuid']))
+        assert partial == {
+            'retry': True,
+            'discard': True,
+            'copies': 1,
+            'progress': 1,
+            'protectedSources': 1,
+        }, partial
+
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks button')].find(x => x.textContent.trim() === 'Discard partial copy').click()")
+        await wait_until(cdp, "Object.keys(localStorage).filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length === 0", timeout=5)
+        discarded = await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          const buttons = [...document.querySelectorAll('#panel-tasks button')].map(x => x.textContent.trim());
+          const tasks = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .filter(x => x.sync_status !== 'deleted');
+          return {
+            copies: tasks.filter(x => x.title === 'partial recovered copy').length,
+            sourceRetained: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length,
+            recoverAvailable: buttons.includes('Recover as new task'),
+            anyDirty: editing.anyTaskDirty(),
+          };
+        })()""" % json.dumps(fixture['uuid']), await_promise=True)
+        assert discarded == {
+            'copies': 0,
+            'sourceRetained': 1,
+            'recoverAvailable': True,
+            'anyDirty': False,
+        }, discarded
+
+        await cdp.eval("""(() => {
+          const invoke = window.__partialRecoveryInvoke;
+          let failed = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'update_task' && Number(args.id) !== %d && !failed) {
+              failed = true;
+              throw { code: 'forced', message: 'forced recovery update failure again' };
+            }
+            return invoke(command, args);
+          };
+          [...document.querySelectorAll('#panel-tasks button')]
+            .find(x => x.textContent.trim() === 'Recover as new task').click();
+        })()""" % fixture['id'])
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks button')].some(x => x.textContent.trim() === 'Retry partial recovery')", timeout=5)
+        await cdp.eval("""(() => {
+          window.__TAURI__.core.invoke = window.__partialRecoveryInvoke;
+          [...document.querySelectorAll('#panel-tasks button')]
+            .find(x => x.textContent.trim() === 'Retry partial recovery').click();
+        })()""")
+        await wait_until(cdp, "Object.keys(localStorage).filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length === 0" % json.dumps(fixture['uuid']), timeout=5)
+        result = await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          const tasks = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .filter(x => x.sync_status !== 'deleted');
+          const copies = tasks.filter(x => x.title === 'partial recovered copy');
+          return {
+            copies: copies.length,
+            notes: copies[0]?.notes_md,
+            pinned: copies[0]?.is_pinned,
+            progress: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length,
+            anyDirty: editing.anyTaskDirty(),
+          };
+        })()""", await_promise=True)
+        assert result == {
+            'copies': 1,
+            'notes': 'protected notes survive partial recovery',
+            'pinned': True,
+            'progress': 0,
+            'anyDirty': False,
+        }, result
+    await check('T66 Partial Task recovery retries the same reachable target', t66_task_partial_recovery_retries_same_visible_target)
+
+    # ── T67: AI task creation reports the retained root and an explicit
+    # continuation when a later checkbox step fails.
+    async def t67_ai_task_partial_creation_returns_usable_continuation():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        result = await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          let childCalls = 0;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'create_task_checkbox') {
+              childCalls += 1;
+              if (childCalls === 2) {
+                throw { code: 'forced', message: 'forced second AI checkbox failure' };
+              }
+            }
+            return invoke(command, args);
+          };
+          const { executeAiCommands } = await import('./tabs/ai/ai-dispatcher.js');
+          const first = (await executeAiCommands([{ name: 'create_task', args: {
+            title: 'AI partial retained root',
+            checkboxes: ['AI partial one', 'AI partial two', 'AI partial three']
+          } }]))[0];
+          window.__TAURI__.core.invoke = invoke;
+          const continuation = Array.isArray(first?.continuation?.commands)
+            ? await executeAiCommands(first.continuation.commands)
+            : [];
+          const tasks = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+            .filter(task => task.sync_status !== 'deleted' && task.title === 'AI partial retained root');
+          const task = tasks[0];
+          const boxes = JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]')
+            .filter(box => box.sync_status !== 'deleted' && Number(box.task_id) === Number(task?.id));
+          return {
+            status: first?.status,
+            partial: first?.partial,
+            itemType: first?.item_type,
+            itemUuid: first?.item_uuid,
+            recent: localStorage.getItem('ai.recent_task_uuid'),
+            completedSteps: first?.completed_steps,
+            failedIndex: first?.failed_step?.index,
+            failedText: first?.failed_step?.text,
+            failedMessage: first?.failed_step?.message,
+            continuationUuid: first?.continuation?.task_uuid,
+            continuationCount: first?.continuation?.commands?.length,
+            continuationStatuses: continuation.map(item => item.status),
+            roots: tasks.length,
+            checkboxTexts: boxes.map(box => box.text).sort(),
+          };
+        })()""", await_promise=True)
+        assert result == {
+            'status': 'partial',
+            'partial': True,
+            'itemType': 'task',
+            'itemUuid': result['itemUuid'],
+            'recent': result['itemUuid'],
+            'completedSteps': 2,
+            'failedIndex': 1,
+            'failedText': 'AI partial two',
+            'failedMessage': 'forced second AI checkbox failure',
+            'continuationUuid': result['itemUuid'],
+            'continuationCount': 2,
+            'continuationStatuses': ['executed', 'executed'],
+            'roots': 1,
+            'checkboxTexts': ['AI partial one', 'AI partial three', 'AI partial two'],
+        }, result
+        assert result['itemUuid'], result
+    await check('T67 AI partial Task creation returns continuation', t67_ai_task_partial_creation_returns_usable_continuation)
+
+    # ── T68: structural link commits must not replace an active dirty
+    # input or destroy its selection while another link is added/deleted.
+    async def t68_task_link_structure_preserves_active_input_and_caret():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'link focus structure owner', categoryId: null, statusId: null
+          });
+          const first = await call('create_task_link', {
+            taskId: task.id, url: 'https://example.com/focus-a', label: 'Focus A',
+            expectedRevision: task.snapshots[0].record.revision
+          });
+          const second = await call('create_task_link', {
+            taskId: task.id, url: 'https://example.com/focus-b', label: 'Focus B',
+            expectedRevision: first.snapshots[0].record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { task, first, second };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('link focus structure owner'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('link focus structure owner')).click()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-editor-link-row').length === 2", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__linkStructure = { invoke, releaseAdd: null, releaseDelete: null };
+          let holdAdd = true;
+          let holdDelete = true;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'create_task_link' && holdAdd) {
+              holdAdd = false;
+              const result = await invoke(command, args);
+              return await new Promise(resolve => {
+                window.__linkStructure.releaseAdd = () => resolve(result);
+              });
+            }
+            if (command === 'delete_task_link' && holdDelete) {
+              holdDelete = false;
+              const result = await invoke(command, args);
+              return await new Promise(resolve => {
+                window.__linkStructure.releaseDelete = () => resolve(result);
+              });
+            }
+            return invoke(command, args);
+          };
+          [...document.querySelectorAll('#panel-tasks button')]
+            .find(button => button.textContent.trim() === '+ Add link').click();
+        })()""")
+        await wait_until(cdp, "typeof window.__linkStructure?.releaseAdd === 'function'", timeout=5)
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-tasks .task-editor-link-row .url-in');
+          window.__linkStructure.addInput = input;
+          input.focus();
+          input.value = 'active add draft value';
+          input.setSelectionRange(7, 11);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.__linkStructure.releaseAdd();
+        })()""")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-editor-link-row').length === 3", timeout=5)
+        await cdp.eval("""(() => {
+          const state = window.__linkStructure;
+          state.addPreserved = state.addInput.isConnected
+            && document.activeElement === state.addInput
+            && state.addInput.value === 'active add draft value'
+            && state.addInput.selectionStart === 7
+            && state.addInput.selectionEnd === 11;
+
+          const rows = [...document.querySelectorAll('#panel-tasks .task-editor-link-row')];
+          const active = rows.find(row => row.querySelector('.url-in')?.value === 'active add draft value')
+            .querySelector('.url-in');
+          const removeRow = rows.find(row => row.querySelector('.url-in')?.value === 'https://example.com/focus-b');
+          state.deleteInput = active;
+          active.focus();
+          active.value = 'active delete draft value';
+          active.setSelectionRange(8, 14);
+          active.dispatchEvent(new Event('input', { bubbles: true }));
+          removeRow.querySelector('button[title="Delete"]').click();
+        })()""")
+        await wait_until(cdp, "typeof window.__linkStructure?.releaseDelete === 'function'", timeout=5)
+        await cdp.eval("window.__linkStructure.releaseDelete()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-editor-link-row').length === 2", timeout=5)
+        result = await cdp.eval("""(() => {
+          const state = window.__linkStructure;
+          const result = {
+            addPreserved: state.addPreserved,
+            deletePreserved: state.deleteInput.isConnected
+              && document.activeElement === state.deleteInput
+              && state.deleteInput.value === 'active delete draft value'
+              && state.deleteInput.selectionStart === 8
+              && state.deleteInput.selectionEnd === 14,
+            values: [...document.querySelectorAll('#panel-tasks .task-editor-link-row .url-in')]
+              .map(input => input.value),
+          };
+          window.__TAURI__.core.invoke = state.invoke;
+          return result;
+        })()""")
+        assert result['addPreserved'] is True, result
+        assert result['deletePreserved'] is True, result
+        assert 'active delete draft value' in result['values'], result
+        assert 'https://example.com/focus-b' not in result['values'], result
+    await check('T68 Task link structure preserves active dirty input', t68_task_link_structure_preserves_active_input_and_caret)
+
+    # ── T69: deleting a link before the active retained row must not move
+    # that row through the DOM and blur or reset its dirty input.
+    async def t69_task_link_preceding_delete_preserves_active_input_and_caret():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const task = await call('create_task', {
+            title: 'preceding link focus owner', categoryId: null, statusId: null
+          });
+          const first = await call('create_task_link', {
+            taskId: task.id, url: 'https://example.com/preceding', label: 'Preceding',
+            expectedRevision: task.snapshots[0].record.revision
+          });
+          const active = await call('create_task_link', {
+            taskId: task.id, url: 'https://example.com/active', label: 'Active',
+            expectedRevision: first.snapshots[0].record.revision
+          });
+          await window.__mockSetTrustedWrites(true);
+          return { task, first, active };
+        })()""", await_promise=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=\"tasks\"]')", timeout=5)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"tasks\"]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-tasks .task-title')].some(x => x.textContent.includes('preceding link focus owner'))", timeout=5)
+        await cdp.eval("[...document.querySelectorAll('#panel-tasks .task-title')].find(x => x.textContent.includes('preceding link focus owner')).click()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-editor-link-row').length === 2", timeout=5)
+        await cdp.eval("""(() => {
+          const invoke = window.__TAURI__.core.invoke;
+          window.__precedingLinkDelete = { invoke, release: null };
+          let held = false;
+          window.__TAURI__.core.invoke = async (command, args = {}) => {
+            if (command === 'delete_task_link' && !held) {
+              held = true;
+              const result = await invoke(command, args);
+              return await new Promise(resolve => {
+                window.__precedingLinkDelete.release = () => resolve(result);
+              });
+            }
+            return invoke(command, args);
+          };
+          const rows = [...document.querySelectorAll('#panel-tasks .task-editor-link-row')];
+          const input = rows[1].querySelector('.url-in');
+          window.__precedingLinkDelete.input = input;
+          input.focus();
+          input.value = 'active delete draft value';
+          input.setSelectionRange(8, 14);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          rows[0].querySelector('button[title="Delete"]').click();
+        })()""")
+        await wait_until(cdp, "typeof window.__precedingLinkDelete?.release === 'function'", timeout=5)
+        await cdp.eval("window.__precedingLinkDelete.release()")
+        await wait_until(cdp, "document.querySelectorAll('#panel-tasks .task-editor-link-row').length === 1", timeout=5)
+        result = await cdp.eval("""(() => {
+          const state = window.__precedingLinkDelete;
+          const values = [...document.querySelectorAll('#panel-tasks .task-editor-link-row .url-in')]
+            .map(input => input.value);
+          const result = {
+            connected: state.input.isConnected,
+            focused: document.activeElement === state.input,
+            caret: [state.input.selectionStart, state.input.selectionEnd],
+            value: state.input.value,
+            values,
+          };
+          window.__TAURI__.core.invoke = state.invoke;
+          return result;
+        })()""")
+        assert result == {
+            'connected': True,
+            'focused': True,
+            'caret': [8, 14],
+            'value': 'active delete draft value',
+            'values': ['active delete draft value'],
+        }, result
+    await check('T69 Task preceding link delete preserves active input', t69_task_link_preceding_delete_preserves_active_input_and_caret)
+
+    # ── T70: persisted partial-recovery progress owns an immutable target
+    # witness across restart. A separately refreshed target must not authorize a
+    # retry or discard after an external edit; an unchanged target still resumes.
+    async def t70_task_partial_recovery_restart_keeps_original_target_witness():
+        async def seed_partial(tag):
+            await cdp.eval("localStorage.clear()")
+            await cdp.send('Page.navigate', url=TEST_URL)
+            await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+            fixture = await cdp.eval("""(async () => {
+              const invoke = window.__TAURI__.core.invoke;
+              const source = await invoke('create_task', {
+                title: %s, categoryId: null, statusId: null
+              });
+              const child = await invoke('create_task_checkbox', {
+                taskId: source.id, parentId: null, text: 'protected checked child',
+                expectedRevision: source.snapshots[0].record.revision
+              });
+              const checked = await invoke('update_task_checkbox', {
+                id: child.id, text: 'protected checked child', isChecked: true,
+                expectedRevision: child.snapshots[0].record.revision
+              });
+              const base = checked.snapshots[0];
+              const working = {
+                model: { ...structuredClone(base.model), title: %s },
+                checkboxes: structuredClone(base.checkboxes),
+                links: structuredClone(base.links),
+              };
+              localStorage.setItem('task_editor_draft_edit_v1_' + source.uuid, JSON.stringify({
+                updatedAt: new Date().toISOString(), snapshot: working,
+                baseline: {
+                  kind: 'task', id: source.id, uuid: source.uuid,
+                  revision: base.record.revision, profileId: 'foreign-restart-profile'
+                },
+                originalSnapshot: base
+              }));
+              await window.__mockSetTrustedWrites(true);
+              return { sourceId: source.id, sourceUuid: source.uuid };
+            })()""" % (json.dumps('restart recovery source ' + tag), json.dumps('restart recovery copy ' + tag)), await_promise=True)
+            await cdp.send('Page.navigate', url=TEST_URL)
+            await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+            partial = await cdp.eval("""(async () => {
+              const editing = await import('./tabs/tasks/task-editing.js');
+              await editing.loadTaskAggregate({ id: %d }, { force: true });
+              const invoke = window.__TAURI__.core.invoke;
+              let failed = false;
+              window.__TAURI__.core.invoke = async (command, args = {}) => {
+                if (command === 'update_task_checkbox' && !failed) {
+                  failed = true;
+                  throw { code: 'forced', message: 'forced checked-state recovery failure' };
+                }
+                return invoke(command, args);
+              };
+              let rejected = false;
+              try {
+                await editing.recoverUnsafeTaskDraftAsCopy(%d);
+              } catch (error) {
+                rejected = true;
+              } finally {
+                window.__TAURI__.core.invoke = invoke;
+              }
+              const key = Object.keys(localStorage)
+                .find(item => item.startsWith('task_editor_draft_recovery_progress_v1_'));
+              const progress = key ? JSON.parse(localStorage.getItem(key)) : null;
+              const copied = progress?.checkboxes?.[Object.keys(progress.checkboxes || {})[0]];
+              return {
+                rejected,
+                progressKey: key,
+                progress,
+                copiedTargetId: copied?.targetId,
+                witnessPresent: !!progress?.targetWitness?.baseline
+                  && !!progress?.targetWitness?.originalSnapshot,
+              };
+            })()""" % (fixture['sourceId'], fixture['sourceId']), await_promise=True)
+            assert partial['rejected'] is True, partial
+            assert partial['progressKey'], partial
+            assert partial['copiedTargetId'], partial
+            return {**fixture, **partial}
+
+        async def restart_with_external_edit(partial, action, external_text):
+            await cdp.send('Page.navigate', url=TEST_URL)
+            await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+            return await cdp.eval("""(async () => {
+              const invoke = window.__TAURI__.core.invoke;
+              const before = await invoke('get_content_snapshot', { kind: 'task', id: %d });
+              await invoke('update_task_checkbox', {
+                id: %d, text: %s, isChecked: false,
+                expectedRevision: before.record.revision
+              });
+              const editing = await import('./tabs/tasks/task-editing.js');
+              await editing.loadTaskAggregate({ id: %d }, { force: true });
+              // A separately opened/refreshed target must not replace the
+              // persisted recovery witness used for authorization.
+              await editing.loadTaskAggregate({ id: %d }, { force: true });
+              let rejected = false;
+              let message = '';
+              try {
+                if (%s === 'retry') await editing.recoverUnsafeTaskDraftAsCopy(%d);
+                else await editing.discardPartialTaskRecovery(%d);
+              } catch (error) {
+                rejected = true;
+                message = String(error?.message || error);
+              }
+              const task = JSON.parse(localStorage.getItem('mock.tasks') || '[]')
+                .find(item => Number(item.id) === %d);
+              const child = JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]')
+                .find(item => Number(item.id) === %d);
+              return {
+                rejected,
+                message,
+                targetLive: task?.sync_status !== 'deleted',
+                childText: child?.text,
+                childChecked: child?.is_checked,
+                progressRetained: Object.keys(localStorage)
+                  .filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length,
+                sourceRetained: Object.keys(localStorage)
+                  .filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length,
+              };
+            })()""" % (
+                partial['progress']['targetId'], partial['copiedTargetId'], json.dumps(external_text),
+                partial['sourceId'], partial['progress']['targetId'], json.dumps(action),
+                partial['sourceId'], partial['sourceId'], partial['progress']['targetId'],
+                partial['copiedTargetId'], json.dumps(partial['sourceUuid']),
+            ), await_promise=True)
+
+        retry_partial = await seed_partial('retry-conflict')
+        retry_conflict = await restart_with_external_edit(
+            retry_partial, 'retry', 'external retry edit must survive')
+
+        discard_partial = await seed_partial('discard-conflict')
+        discard_conflict = await restart_with_external_edit(
+            discard_partial, 'discard', 'external discard edit must survive')
+
+        unchanged = await seed_partial('unchanged')
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        unchanged_result = await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          await editing.loadTaskAggregate({ id: %d }, { force: true });
+          await editing.loadTaskAggregate({ id: %d }, { force: true });
+          const recovered = await editing.recoverUnsafeTaskDraftAsCopy(%d);
+          const child = JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]')
+            .find(item => Number(item.id) === %d);
+          return {
+            recoveredId: recovered?.id,
+            childText: child?.text,
+            childChecked: child?.is_checked,
+            progress: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length,
+            sourceRetained: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length,
+          };
+        })()""" % (
+            unchanged['sourceId'], unchanged['progress']['targetId'], unchanged['sourceId'],
+            unchanged['copiedTargetId'], json.dumps(unchanged['sourceUuid']),
+        ), await_promise=True)
+
+        malformed = await seed_partial('malformed')
+        await cdp.eval("""(() => {
+          const progress = JSON.parse(localStorage.getItem(%s));
+          delete progress.targetWitness;
+          localStorage.setItem(%s, JSON.stringify(progress));
+        })()""" % (json.dumps(malformed['progressKey']), json.dumps(malformed['progressKey'])))
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!window.__TAURI__?.core?.invoke", timeout=5)
+        malformed_result = await cdp.eval("""(async () => {
+          const editing = await import('./tabs/tasks/task-editing.js');
+          await editing.loadTaskAggregate({ id: %d }, { force: true });
+          await editing.loadTaskAggregate({ id: %d }, { force: true });
+          let retryRejected = false;
+          try {
+            await editing.recoverUnsafeTaskDraftAsCopy(%d);
+          } catch (error) {
+            retryRejected = true;
+          }
+          let discardRejected = false;
+          try {
+            await editing.discardPartialTaskRecovery(%d);
+          } catch (error) {
+            discardRejected = true;
+          }
+          const child = JSON.parse(localStorage.getItem('mock.task_checkboxes') || '[]')
+            .find(item => Number(item.id) === %d);
+          return {
+            retryRejected,
+            discardRejected,
+            childText: child?.text,
+            childChecked: child?.is_checked,
+            progress: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_progress_v1_')).length,
+            sourceRetained: Object.keys(localStorage)
+              .filter(key => key.startsWith('task_editor_draft_recovery_v1_' + %s + '_')).length,
+          };
+        })()""" % (
+            malformed['sourceId'], malformed['progress']['targetId'], malformed['sourceId'],
+            malformed['sourceId'],
+            malformed['copiedTargetId'], json.dumps(malformed['sourceUuid']),
+        ), await_promise=True)
+
+        assert retry_conflict['rejected'] is True, retry_conflict
+        assert retry_conflict['targetLive'] is True, retry_conflict
+        assert retry_conflict['childText'] == 'external retry edit must survive', retry_conflict
+        assert retry_conflict['childChecked'] is False, retry_conflict
+        assert retry_conflict['progressRetained'] == 1, retry_conflict
+        assert retry_conflict['sourceRetained'] == 1, retry_conflict
+        assert retry_partial['witnessPresent'] is True, retry_partial
+
+        assert discard_conflict['rejected'] is True, discard_conflict
+        assert discard_conflict['targetLive'] is True, discard_conflict
+        assert discard_conflict['childText'] == 'external discard edit must survive', discard_conflict
+        assert discard_conflict['childChecked'] is False, discard_conflict
+        assert discard_conflict['progressRetained'] == 1, discard_conflict
+        assert discard_conflict['sourceRetained'] == 1, discard_conflict
+        assert discard_partial['witnessPresent'] is True, discard_partial
+
+        assert unchanged['witnessPresent'] is True, unchanged
+        assert unchanged_result == {
+            'recoveredId': unchanged['progress']['targetId'],
+            'childText': 'protected checked child',
+            'childChecked': True,
+            'progress': 0,
+            'sourceRetained': 0,
+        }, unchanged_result
+
+        assert malformed_result == {
+            'retryRejected': True,
+            'discardRejected': True,
+            'childText': 'protected checked child',
+            'childChecked': False,
+            'progress': 1,
+            'sourceRetained': 1,
+        }, malformed_result
+    await check('T70 Task recovery restart preserves target witness', t70_task_partial_recovery_restart_keeps_original_target_witness)
+
+    async def t71_mcp_settings_lifecycle():
+        result = await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const empty = await invoke('agent_get_settings');
+          const settings = {enabled: true, modules: ['notes'], note_folder_uuids: []};
+          const enabled = await invoke('agent_set_settings', {settings});
+          const issued = await invoke('agent_rotate_credential');
+          const after = await invoke('agent_get_settings');
+          const disabled = await invoke('agent_set_settings', {settings: {...settings, enabled: false}});
+          const again = await invoke('agent_set_settings', {settings});
+          await invoke('agent_set_settings', {settings: {...settings, enabled: false}});
+          return {
+            initiallyOff: !empty.enabled && !empty.has_credential && empty.endpoint === null,
+            awaitsKey: enabled.enabled && enabled.endpoint === null,
+            issued: /^[0-9a-f]{64}$/.test(issued.token) && !!issued.status.endpoint,
+            hidesKey: after.has_credential && !('token' in after) && !JSON.stringify(after).includes(issued.token),
+            revoked: !disabled.has_credential && disabled.endpoint === null && !again.has_credential,
+          };
+        })()""", await_promise=True)
+        assert result == {'initiallyOff': True, 'awaitsKey': True, 'issued': True, 'hidesKey': True, 'revoked': True}, result
+    await check('T71 MCP mock settings lifecycle does not reveal saved keys', t71_mcp_settings_lifecycle)
+
+    async def t72_reserved_settings_and_folder_delete():
+        result = await cdp.eval("""(async () => {
+          const call = window.__TAURI__.core.invoke;
+          const f = await call('create_note_folder', {name:'delete guard', sortOrder:0});
+          const sub = await call('create_note_folder', {name:'keep child', sortOrder:0, parentId:f.id});
+          const n = await call('create_note', {folderId:f.id, title:'keep text', content:'Текст 📝'});
+          const reject = async (f) => {try {await f(); return false;} catch {return true;}};
+          const guarded = await reject(() => call('set_setting',{key:'agent.trusted_writes_enabled',value:'true'}));
+          const blocked = await reject(() => call('delete_note_folder',{id:f.id}));
+          const stillThere=(await call('list_notes',{folderId:f.id})).some(x=>x.id===n.id);
+          await call('delete_note_folder',{id:sub.id});
+          await call('delete_note_folder',{id:f.id});
+          return [guarded,blocked,stillThere,(await call('list_notes',{folderId:f.id})).length];
+        })()""", await_promise=True)
+        assert result == [True,True,True,0], result
+    await check('T72 Reserved setting and folder deletion preserve user intent', t72_reserved_settings_and_folder_delete)
+
+    async def t73_sync_conflict_reader():
+        await cdp.eval("""(() => {
+          document.querySelector('.settings-overlay')?.remove();
+          window.__mockComparisonEntries = [
+            {id:1,paused:true,kind:'notes',record_uuid:'u1',label:'Case one',local_at:'2026-11-29',remote_at:'2026-11-29',
+             local_status:'saved',remote_status:'saved',local:{content:'Локально 🌲'},remote:{content:'<b>На сервере</b>'}},
+            {id:2,kind:'shortcuts',record_uuid:'u2',label:'Case two',local_at:'2026-11-29',
+             local_status:'saved',remote_status:'not_observed',local:{value:'snippet'},remote:null}];
+          window.__comparisonBefore = window.__mockLastSyncCall;
+          document.querySelector('.tab-btn[title="Settings"]').click();
+        })()""")
+        await wait_until(cdp, "!!document.querySelector('.settings-tab-btn')", timeout=3)
+        await cdp.eval("[...document.querySelectorAll('.settings-tab-btn')].find(b=>b.textContent.trim()==='Sync').click()")
+        await wait_until(cdp, "!!document.querySelector('[data-open-sync-comparison]')", timeout=3)
+        await cdp.eval("document.querySelector('[data-open-sync-comparison]').click()")
+        await wait_until(cdp, "!!document.querySelector('[data-conflict-id=\"1\"]')", timeout=3)
+        await cdp.eval("document.querySelector('[data-conflict-id=\"1\"]').click()")
+        await wait_until(cdp,"document.querySelector('[data-conflict-detail]')?.textContent.includes('<b>На сервере</b>')",timeout=3)
+        assert await cdp.eval("document.querySelector('[data-conflict-detail]').textContent.includes('Локально 🌲') && !document.querySelector('[data-conflict-detail] b')")
+        assert await cdp.eval("document.querySelector('[data-conflict-detail]').textContent.includes('Sync paused') && document.querySelector('[data-conflict-id=\"1\"]').textContent.includes('Paused')")
+        await cdp.eval("document.querySelector('[data-conflict-id=\"2\"]').click()")
+        await wait_until(cdp,"document.querySelector('[data-conflict-detail]')?.textContent.includes('Not observed')",timeout=3)
+        assert await cdp.eval("!document.querySelector('[data-conflict-detail]').textContent.includes('Локально 🌲') && window.__comparisonBefore === window.__mockLastSyncCall")
+        assert await cdp.eval("document.querySelector('[data-conflict-detail]').textContent.includes('Historical') && document.querySelector('[data-conflict-id=\"2\"]').textContent.includes('Historical')")
+    await check('T73 Sync comparison is read-only and renders saved text literally', t73_sync_conflict_reader)
+
+    async def t74_comparison_context_switch():
+        result=await cdp.eval("""(async()=>{
+          const {renderInspector}=await import('./sync-comparison/view.js');
+          const root=document.createElement('div');document.body.append(root);
+          let scope='A', detail, resolveDetail;
+          const rows=Array.from({length:30},(_,i)=>({id:100-i,label:'Private '+scope,kind:'notes'}));
+          const later=new Promise(r=>resolveDetail=r);
+          const read=async(args)=>{
+            if(args.context && args.context!==scope) throw Error('Comparison context changed');
+            if(args.id){await later; return {label:'Saved A',local_status:'saved',local:{content:'Detail A'},remote_status:'not_observed'};}
+            return {context:scope,rows:args.before?[]:rows};
+          };
+          const stop=renderInspector(root,read);await new Promise(r=>setTimeout(r,10));
+          root.querySelector('[data-conflict-id]')?.click();
+          [...root.querySelectorAll('button')].find(b=>b.textContent==='Show older records').click();
+          resolveDetail();await new Promise(r=>setTimeout(r,10));
+          detail=root.textContent.includes('Detail A');
+          scope='B';root.querySelector('[data-conflict-id]')?.click();await new Promise(r=>setTimeout(r,10));
+          const cleared=!root.textContent.includes('Private A')&&!root.textContent.includes('Detail A');
+          stop();root.remove();return {detail,cleared};
+        })()""")
+        assert result == {'detail':True,'cleared':True},result
+    await check('T74 Inspector keeps selection across pagination and clears stale account text',t74_comparison_context_switch)
+
+    async def t75_partial_sync():
+        ok = await cdp.eval("""(async()=>{
+          const {doSync}=await import('./components/status-bar.js');
+          let applied;
+          window.__mockTriggerSync=()=>({paused:1,push:{total:0},pull:{total:1,pulled:{notes:['other']}}});
+          const listener=e=>{applied=e.detail.result.pull.total;};
+          window.addEventListener('snippets:sync-complete',listener);
+          try {await doSync();return applied===1 && document.querySelector('#status-bar .sb-sync').textContent.includes('1 paused');}
+          finally{window.removeEventListener('snippets:sync-complete',listener);delete window.__mockTriggerSync;}
+        })()""")
+        assert ok, 'Partial success must refresh other content and show its pause count'
+    await check('T75 Partial sync refreshes independent records and reports the pause', t75_partial_sync)
+
+    async def t76_live_conflict_preview():
+        result=await cdp.eval("""(async()=>{
+          const {renderInspector}=await import('./sync-comparison/view.js');
+          const root=document.createElement('div');document.body.append(root);
+          const r={id:4,kind:'shortcuts',label:'Chosen',paused:true,local_status:'saved',remote_status:'saved',local:{value:'old local'},remote:{value:'old server'}};
+          let calls=0,finish;
+          const stop=renderInspector(root,async a=>a.id?r:{context:'ctx',rows:[r]},async a=>{
+            if(a.context!=='ctx'||a.id!==4)throw Error('wrong selection');calls++;
+            return new Promise(res=>finish=()=>res({...r,context:'ctx',local:{value:'new local'},remote:{value:'<img>fresh server'}}));
+          });
+          const tick=()=>new Promise(res=>setTimeout(res,5));
+          try{
+            await tick();root.querySelector('[data-conflict-id]').click();await tick();
+            const check=root.querySelector('[data-fetch-live]');
+            if(!check||calls!==0)return 'missing explicit preview';
+            check.click();await tick();finish();await tick();
+            if(!root.innerText.includes('<img>fresh server')||!root.innerText.includes('new local')||root.querySelector('img'))return 'fresh output';
+            root.querySelector('[data-show-history]').click();await tick();
+            if(!root.innerText.includes('old server')||root.innerText.includes('fresh server'))return 'history was not restored';
+            root.querySelector('[data-fetch-live]').click();await tick();
+            root.querySelector('[data-conflict-id]').click();await tick();finish();await tick();
+            return calls===2 && !root.innerText.includes('fresh server')?'ok':'stale reply';
+          }finally{stop();root.remove();}
+        })()""")
+        assert result=='ok',result
+    await check('T76 Only explicit fresh comparison fetches and stale responses cannot replace history',t76_live_conflict_preview)
+
+    async def t77_resolution():
+        result=await cdp.eval("""(async()=>{
+          const {renderInspector}=await import('./sync-comparison/view.js');
+          const root=document.createElement('div');document.body.append(root);
+          let ctx='first',done=false,restored=false,accepted=0;
+          const row=()=>({id:7,kind:'notes',label:'Test',paused:!done,local_status:'saved',remote_status:'saved',local:{content:'before'},remote:{content:'after'},archives:done?[{id:9,at:'today',restored}]:[]});
+          const stop=renderInspector(root,async a=>a.id?row():{context:ctx,rows:[row()]},async a=>({...row(),context:ctx,proof:'reviewed'}),
+            async a=>{if(a.proof!=='reviewed'||a.context!==ctx||a.id!==7)throw Error('bad proof');accepted++;done=true;ctx='next';return {context:ctx,archive_id:9};},
+            async a=>{if(a.context!==ctx||a.archive!==9||a.id!==7)throw Error('bad restore');restored=true;return {created:true};});
+          const tick=()=>new Promise(r=>setTimeout(r,10)), click=async s=>{const b=root.querySelector(s);if(!b)throw Error('Missing '+s);b.click();await tick();};
+          try{
+            await tick();await click('[data-conflict-id]');if(root.querySelector('[data-accept]'))return 'offered on history';
+            await click('[data-fetch-live]');await click('[data-accept]');if(accepted)return 'accepted without confirmation';
+            await click('[data-confirm]');if(accepted!==1||restored)return 'unexpected write';
+            await click('[data-restore]');await click('[data-confirm]');
+            return restored && !root.querySelector('[data-restore]') ? 'ok':'not refreshed';
+          }finally{stop();root.remove();}
+        })()""")
+        assert result=='ok',result
+    await check('T77 Accept only after fresh review and restore as a separate copy',t77_resolution)
 
     # Summary
     print()

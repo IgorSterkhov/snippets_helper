@@ -1,5 +1,13 @@
-import { call } from '../../tauri-api.js';
 import { showToast } from '../../components/toast.js';
+import { errorMessage } from '../../content-revisions.js';
+import {
+  markTaskField,
+  markTaskIssue,
+  mutateTaskAggregate,
+  reorderTaskAggregates,
+  taskCheckboxes,
+  taskModel,
+} from './task-editing.js';
 
 // Pointer-based drag-and-drop for the Tasks tab. Pointer (not HTML5 DnD)
 // because Tauri WebView2 has known HTML5 DnD issues.
@@ -151,6 +159,8 @@ function startDrag(handle, kind, e) {
   if (!source) return;
 
   const rect = source.getBoundingClientRect();
+  const originalParent = source.parentElement;
+  const originalNextSibling = source.nextElementSibling;
 
   const ghost = source.cloneNode(true);
   ghost.classList.add('task-dnd-drag-clone');
@@ -196,6 +206,7 @@ function startDrag(handle, kind, e) {
     source.style.display = 'none';
     active = {
       kind, handle, source, listEl,
+      originalParent, originalNextSibling,
       offsetX: e.clientX - rect.left,
       offsetY: e.clientY - rect.top,
       ghost,
@@ -214,6 +225,7 @@ function startDrag(handle, kind, e) {
 
   active = {
     kind, handle, source, listEl,
+    originalParent, originalNextSibling,
     offsetX: e.clientX - rect.left,
     offsetY: e.clientY - rect.top,
     ghost,
@@ -558,7 +570,13 @@ async function onPointerUp(e, {
     }
     const draggedId = Number(active.source.dataset.cbId);
     const orderedIds = rowsInOrder.map(el => Number(el.dataset.cbId));
-    await onCheckboxReorderCommit(taskId, draggedId, orderedIds, nestUnder);
+    try {
+      const committed = await onCheckboxReorderCommit(taskId, draggedId, orderedIds, nestUnder);
+      if (committed === false) restoreOriginalPlacement(active);
+    } catch (error) {
+      restoreOriginalPlacement(active);
+      throw error;
+    }
   } else if (active.kind === 'pinned-chip') {
     if (active.mode !== 'reorder') return;
     const listEl = active.listEl;
@@ -574,9 +592,24 @@ async function onPointerUp(e, {
       .map(el => Number(el.dataset.taskId))
       .filter(Number.isFinite);
     if (orderedPinnedIds.length >= 2 && typeof onPinnedReorderCommit === 'function') {
-      await onPinnedReorderCommit(orderedPinnedIds);
+      try {
+        const committed = await onPinnedReorderCommit(orderedPinnedIds);
+        if (committed === false) restoreOriginalPlacement(active);
+      } catch (error) {
+        restoreOriginalPlacement(active);
+        throw error;
+      }
     }
   }
+}
+
+function restoreOriginalPlacement(drag) {
+  const parent = drag?.originalParent;
+  const source = drag?.source;
+  if (!parent || !source) return;
+  const next = drag.originalNextSibling;
+  if (next?.parentElement === parent) parent.insertBefore(source, next);
+  else parent.appendChild(source);
 }
 
 function cleanup() {
@@ -616,24 +649,27 @@ function cleanup() {
 // ── Commit helpers invoked by index.js ────────────────────────────
 
 export async function commitCardMetaChange(state, taskId, kind, newId) {
-  const task = state.tasks.find(t => t.id === taskId) || state.pinned.find(t => t.id === taskId);
-  if (!task) return;
-  const patch = { ...task };
-  if (kind === 'category') patch.category_id = newId;
-  else if (kind === 'status') patch.status_id = newId;
+  const listed = state.tasks.find(t => t.id === taskId) || state.pinned.find(t => t.id === taskId);
+  const task = taskModel(taskId, listed);
+  if (!task) return false;
+  const field = kind === 'category' ? 'category_id' : kind === 'status' ? 'status_id' : null;
+  if (!field) return false;
+  markTaskField(taskId, field, newId);
   try {
-    await call('update_task', {
-      id: task.id,
-      title: task.title || '',
-      categoryId: patch.category_id,
-      statusId: patch.status_id,
-      isPinned: !!task.is_pinned,
-      bgColor: task.bg_color,
-      trackerUrl: task.tracker_url,
-      notesMd: task.notes_md || '',
-    });
+    await mutateTaskAggregate(taskId, 'update_task', (_entry, working) => ({
+      id: taskId,
+      title: working.model.title || '',
+      categoryId: working.model.category_id,
+      statusId: working.model.status_id,
+      isPinned: !!working.model.is_pinned,
+      bgColor: working.model.bg_color,
+      trackerUrl: working.model.tracker_url,
+      notesMd: working.model.notes_md || '',
+    }), [`model.${field}`]);
+    return true;
   } catch (e) {
-    showToast('Update failed: ' + e, 'error');
+    showToast('Update failed: ' + errorMessage(e), 'error');
+    return false;
   }
 }
 
@@ -641,10 +677,10 @@ export async function commitCardReorder(state, draggedId, beforeId) {
   // Derive the full new id order from the current `state.tasks` list —
   // move `draggedId` to be immediately before `beforeId` (or to the end
   // if beforeId is null).
-  if (!state || !Array.isArray(state.tasks)) return;
+  if (!state || !Array.isArray(state.tasks)) return false;
   const ids = state.tasks.map(t => t.id);
   const from = ids.indexOf(draggedId);
-  if (from === -1) return;
+  if (from === -1) return false;
   ids.splice(from, 1);
   let to;
   if (beforeId == null) {
@@ -654,37 +690,45 @@ export async function commitCardReorder(state, draggedId, beforeId) {
     if (to === -1) to = ids.length;
   }
   ids.splice(to, 0, draggedId);
-  if (ids.length < 2) return;
+  if (ids.length < 2) return true;
   try {
-    await call('reorder_tasks', { ids });
+    await reorderTaskAggregates(ids);
+    return true;
   } catch (e) {
-    showToast('Reorder failed: ' + e, 'error');
+    const message = errorMessage(e);
+    markTaskIssue(draggedId, message);
+    showToast('Reorder failed: ' + message, 'error');
+    return false;
   }
 }
 
 export async function commitPinnedChipReorder(state, orderedPinnedIds) {
-  if (!state || !Array.isArray(state.tasks) || !Array.isArray(orderedPinnedIds)) return;
+  if (!state || !Array.isArray(state.tasks) || !Array.isArray(orderedPinnedIds)) return false;
   const pinnedIds = orderedPinnedIds.map(Number).filter(Number.isFinite);
-  if (pinnedIds.length < 2) return;
+  if (pinnedIds.length < 2) return true;
   const pinnedSet = new Set(pinnedIds);
   const remainingVisibleIds = state.tasks
     .map(t => t.id)
     .filter(id => !pinnedSet.has(id));
   const ids = [...pinnedIds, ...remainingVisibleIds];
-  if (ids.length < 2) return;
+  if (ids.length < 2) return true;
   try {
-    await call('reorder_tasks', { ids });
+    await reorderTaskAggregates(ids);
+    return true;
   } catch (e) {
-    showToast('Pinned reorder failed: ' + e, 'error');
+    const message = errorMessage(e);
+    if (pinnedIds.length) markTaskIssue(pinnedIds[0], message);
+    showToast('Pinned reorder failed: ' + message, 'error');
+    return false;
   }
 }
 
 export async function commitCheckboxReorder(taskId, draggedId, orderedIds, nestUnder) {
   try {
-    const items = await call('list_task_checkboxes', { taskId });
+    const items = taskCheckboxes(taskId).map(item => structuredClone(item));
     const byId = new Map(items.map(x => [x.id, { ...x }]));
     const dragged = byId.get(draggedId);
-    if (!dragged) return;
+    if (!dragged) return false;
 
     const idxInOrder = orderedIds.indexOf(draggedId);
     const prevId = idxInOrder > 0 ? orderedIds[idxInOrder - 1] : null;
@@ -699,9 +743,9 @@ export async function commitCheckboxReorder(taskId, draggedId, orderedIds, nestU
     if (nestUnder) {
       // Nest check: depth(nestUnder) + 1 ≤ 3
       const destDepth = depthOf(nestUnder, byId);
-      if (destDepth >= 2) {
+      if (destDepth >= 3) {
         showToast('Max nesting depth is 3', 'info');
-        return;
+        return false;
       }
       newParentId = nestUnder;
     } else {
@@ -715,7 +759,7 @@ export async function commitCheckboxReorder(taskId, draggedId, orderedIds, nestU
     const descendants = descendantIdsOf(draggedId, byId);
     if (newParentId != null && (newParentId === draggedId || descendants.has(newParentId))) {
       showToast('Cannot nest under itself', 'info');
-      return;
+      return false;
     }
 
     dragged.parent_id = newParentId;
@@ -733,9 +777,11 @@ export async function commitCheckboxReorder(taskId, draggedId, orderedIds, nestU
     }
 
     const entries = Array.from(entriesById.values());
-    await call('reorder_task_checkboxes', { taskId, entries });
+    await mutateTaskAggregate(taskId, 'reorder_task_checkboxes', () => ({ taskId, entries }));
+    return true;
   } catch (e) {
-    showToast('Reorder failed: ' + e, 'error');
+    showToast('Reorder failed: ' + errorMessage(e), 'error');
+    return false;
   }
 }
 

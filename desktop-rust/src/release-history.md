@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Desktop sync conflicts: compare a paused note or snippet, accept the
+  rechecked server version locally, and recover the previous saved text as
+  a separate unpublished copy. Existing public links keep their original UUID.
+
 ## f-20260901-1 (2026-09-01)
 
 - **Adaptive Telegra.ph tables:** narrow Markdown tables remain compact and

@@ -71,6 +71,8 @@ function startAfterThreshold(container, source, startEvent, opts) {
 
 function startDrag(container, source, event, opts) {
   const rect = source.getBoundingClientRect();
+  const originalParent = source.parentElement;
+  const originalNextSibling = source.nextElementSibling;
   const ghost = source.cloneNode(true);
   ghost.classList.add('wrapped-chip-dnd-ghost');
   ghost.style.position = 'fixed';
@@ -98,6 +100,8 @@ function startDrag(container, source, event, opts) {
   return {
     container,
     source,
+    originalParent,
+    originalNextSibling,
     ghost,
     placeholder,
     offsetX: event.clientX - rect.left,
@@ -190,8 +194,23 @@ async function finishDrag(active) {
     .map(chip => Number(chip.dataset[active.datasetKey]))
     .filter(Number.isFinite);
   if (ids.length >= 2 && typeof active.onReorder === 'function') {
-    await active.onReorder(ids);
+    try {
+      const committed = await active.onReorder(ids);
+      if (committed === false) restoreOriginalPlacement(active);
+    } catch (error) {
+      restoreOriginalPlacement(active);
+      throw error;
+    }
   }
+}
+
+function restoreOriginalPlacement(active) {
+  const parent = active?.originalParent;
+  const source = active?.source;
+  if (!parent || !source) return;
+  const next = active.originalNextSibling;
+  if (next?.parentElement === parent) parent.insertBefore(source, next);
+  else parent.appendChild(source);
 }
 
 function cleanup(active) {

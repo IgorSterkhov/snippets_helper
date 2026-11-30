@@ -49,6 +49,8 @@ const i18n = {
     commits_desc: 'Build structured commit messages with customizable tags. Maintain a history of past commit messages for quick reuse. Manage commit tags from Settings.',
 
     settings_name: 'Settings',
+    conflict_name: 'Conflicting notes and snippets',
+    conflict_desc: 'Open Settings → Sync → View sync conflicts. Select a paused item and use Check current versions. Accept server version rechecks both saved copies; if either changed, compare again. The previous local version stays on this computer. Restore as separate copy creates an unpublished note or snippet that can sync normally. The original and its public link stay in place.',
     settings_desc: 'Configure sync, updates, display preferences, provider tokens, and per-tool options in a fixed-height two-pane settings window with a left navigation rail so every section remains visible. The left navigation rail keeps labels left-aligned and scrolls internally when needed. Settings > Updates can check native/frontend updates, revert a frontend hot update, and clear WebView frontend cache before reloading if macOS keeps showing an old frontend. Settings > AI stores the current sync user DeepSeek key and Telegram bot token on the server, can check DeepSeek balance, opens the DeepSeek usage cabinet in the browser, and manages Telegram chat pairing from the desktop UI. Server-appointed admins see an additional Users / Limits tab for checking user activity and storage usage, then adjusting each user media quota and max upload size. Admin assignment is intentionally not available in the UI and is done only by a server-side command.',
 
     exec_name: 'Exec',
@@ -127,6 +129,8 @@ const i18n = {
     commits_desc: 'Составляйте структурированные сообщения коммитов с настраиваемыми тегами. Ведите историю сообщений для быстрого повторного использования. Управляйте тегами коммитов в Настройках.',
 
     settings_name: 'Настройки',
+    conflict_name: 'Конфликты заметок и сниппетов',
+    conflict_desc: 'Откройте Settings → Sync → View sync conflicts. Выберите запись на паузе и нажмите Check current versions. При нажатии Accept server version приложение перепроверит обе сохранённые версии. Если одна изменилась, потребуется новое сравнение. Прежний текст хранится на этом компьютере. Restore as separate copy создаёт отдельную неопубликованную запись, которая может синхронизироваться. Оригинал и его публичная ссылка остаются на месте.',
     settings_desc: 'Настройка синхронизации, обновлений, внешнего вида, provider-токенов и параметров отдельных инструментов в двухпанельном окне фиксированной высоты с левой навигацией, где все разделы остаются видимыми. Левая навигация выравнивает подписи по левому краю и прокручивается внутри панели, если пунктов становится слишком много. Settings > Updates умеет проверять native/frontend-обновления, откатывать frontend hot update и очищать WebView frontend cache перед перезагрузкой, если macOS продолжает показывать старый frontend. Settings > AI сохраняет DeepSeek-ключ и Telegram bot token текущего sync-пользователя на сервере, умеет проверять баланс DeepSeek, открывать кабинет DeepSeek usage и управлять привязкой Telegram-чата из desktop UI. Администраторы, назначенные на сервере, видят дополнительную вкладку Users / Limits: там отображаются пользователи, последняя активность, использование хранилища, квота и максимальный размер загрузки. Назначение админов намеренно не доступно в UI и выполняется только серверной командой.',
 
     exec_name: 'Выполнение',
@@ -347,6 +351,7 @@ function renderFeatures(container, lang) {
     { name: t(lang, 'superset_name'),  desc: t(lang, 'superset_desc') },
     { name: t(lang, 'commits_name'),   desc: t(lang, 'commits_desc') },
     { name: t(lang, 'settings_name'),  desc: t(lang, 'settings_desc') },
+    { name: t(lang, 'conflict_name'),  desc: t(lang, 'conflict_desc') },
     { name: t(lang, 'exec_name'),      desc: t(lang, 'exec_desc') },
     { name: t(lang, 'search_name'),    desc: t(lang, 'search_desc') },
     { name: t(lang, 'clickhouse_name'), desc: t(lang, 'clickhouse_desc') },

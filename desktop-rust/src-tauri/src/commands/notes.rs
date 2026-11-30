@@ -3,6 +3,7 @@ use crate::db::{
     queries, DbState,
 };
 use tauri::State;
+use crate::agent::{AgentError, RecordKind, ui};
 
 // ── Note Folders ────────────────────────────────────────────
 
@@ -48,8 +49,9 @@ pub fn move_note_folder(
 
 #[tauri::command]
 pub fn delete_note_folder(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_note_folder(&conn, id).map_err(|e| e.to_string())
+    let mut conn = state.lock_recover();
+    ui::write(&mut conn,&[],|tx|queries::delete_note_folder(tx,id)
+        .map_err(|msg|AgentError::new("folder",&msg))).map(|_|()).map_err(|e|e.message)
 }
 
 // ── Notes ───────────────────────────────────────────────────
@@ -66,9 +68,9 @@ pub fn create_note(
     folder_id: i64,
     title: String,
     content: String,
-) -> Result<Note, String> {
-    let conn = state.lock_recover();
-    queries::create_note(&conn, folder_id, &title, &content).map_err(|e| e.to_string())
+) -> Result<ui::Created<Note>, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::create(&mut conn, RecordKind::Note, |tx| queries::create_note(tx, folder_id, &title, &content), |model|model.id)
 }
 
 #[tauri::command]
@@ -78,19 +80,20 @@ pub fn update_note(
     title: String,
     content: String,
     is_pinned: bool,
-) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::update_note(&conn, id, &title, &content, is_pinned).map_err(|e| e.to_string())
+    expected_revision: Option<String>,
+) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Note,id,expected_revision,|tx| queries::update_note(tx,id,&title,&content,is_pinned))
 }
 
 #[tauri::command]
-pub fn reorder_pinned_notes(state: State<DbState>, ids: Vec<i64>) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::reorder_pinned_notes(&conn, &ids).map_err(|e| e.to_string())
+pub fn reorder_pinned_notes(state: State<DbState>, ids: Vec<i64>, expected_revisions:Option<Vec<ui::ExpectedRevision>>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::reordered(&mut conn,RecordKind::Note,&ids,expected_revisions,|tx|queries::reorder_pinned_notes(tx,&ids))
 }
 
 #[tauri::command]
-pub fn delete_note(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_note(&conn, id).map_err(|e| e.to_string())
+pub fn delete_note(state: State<DbState>, id: i64, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Note,id,expected_revision,|tx|queries::delete_note(tx,id))
 }

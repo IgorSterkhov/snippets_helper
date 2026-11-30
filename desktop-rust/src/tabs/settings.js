@@ -571,7 +571,8 @@ async function renderSync(container) {
   certInput.type = 'text';
   certInput.className = 'settings-input';
   certInput.value = caCert;
-  certInput.placeholder = '/path/to/ca.pem';
+  certInput.placeholder = 'Optional — leave empty for public HTTPS certificates';
+  certInput.title = 'HTTPS is required. Set a PEM root CA path only for a private certificate authority.';
   certInput.style.flex = '1';
   certInput.addEventListener('change', () => saveSetting('sync_ca_cert', certInput.value));
   certRow.appendChild(certInput);
@@ -609,7 +610,7 @@ async function renderSync(container) {
       const result = await doSync();
       const pushN = result.push?.total || 0;
       const pullN = result.pull?.total || 0;
-      showToast(`Connection OK. Pushed: ${pushN}, Pulled: ${pullN}`, 'success');
+      showToast(`Connection OK. Pushed: ${pushN}, Pulled: ${pullN}` + (result.paused ? `. Paused records: ${result.paused}.` : ''), 'success');
     } catch (err) {
       showToast('Connection failed: ' + err, 'error');
     } finally {
@@ -618,6 +619,14 @@ async function renderSync(container) {
     }
   });
   actions.appendChild(testBtn);
+
+  const compare = el('button', { text: 'View sync conflicts', class: 'btn-secondary' });
+  compare.dataset.openSyncComparison = '';
+  compare.addEventListener('click', async () => {
+    try { await call('open_sync_comparison'); }
+    catch (err) { showToast('Cannot open sync conflicts: ' + err, 'error'); }
+  });
+  actions.appendChild(compare);
 
   const registerBtn = el('button', { text: 'Register' });
   registerBtn.addEventListener('click', async () => {
@@ -1223,10 +1232,10 @@ async function renderUpdates(container) {
     forceBtn.disabled = true;
     forceBtn.textContent = 'Syncing...';
     try {
-      const result = await call('force_full_sync');
+      const result = await call('force_full_sync', {reportPaused:true});
       const pushN = result.push?.total || 0;
       const pullN = result.pull?.total || 0;
-      showToast(`Full sync complete! Pushed: ${pushN}, Pulled: ${pullN}. Restart app to see data.`, 'success');
+      showToast(`Full sync finished. Pushed: ${pushN}, Pulled: ${pullN}.` + (result.paused ? ` Paused records: ${result.paused}.` : '') + ' Restart app to see data.', 'success');
     } catch (err) {
       showToast('Sync error: ' + err, 'error');
     } finally {
@@ -1454,8 +1463,8 @@ export async function checkFirstRun() {
         await call('set_setting', { key: 'setup_complete', value: '1' });
         if (url && key) {
           try {
-            await doSync();
-            showToast('Sync completed', 'success');
+            const result = await doSync();
+            showToast(result.paused ? `Sync finished. Paused records: ${result.paused}.` : 'Sync completed', 'success');
           } catch (err) {
             showToast('Sync failed: ' + err, 'error');
           }

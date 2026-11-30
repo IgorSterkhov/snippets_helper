@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod agent;
 pub mod ai;
 pub mod notes;
 pub mod settings;
@@ -6,6 +7,7 @@ pub mod shortcuts;
 pub mod share_links;
 pub mod sql_tools;
 pub mod sync_cmd;
+pub mod sync_comparison;
 pub mod superset;
 pub mod commits;
 pub mod clickhouse_docs;
@@ -22,3 +24,4 @@ pub mod ota;
 pub mod tasks;
 pub mod whisper;
 pub mod gemma;
+pub mod content;

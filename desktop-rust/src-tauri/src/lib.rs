@@ -2,6 +2,7 @@ use tauri::{Manager, WindowEvent};
 use tauri::http::{Response, StatusCode};
 
 mod db;
+mod agent;
 mod commands;
 mod handlers;
 mod clipboard;
@@ -62,8 +63,10 @@ pub fn run() {
         }
     };
 
+    let mcp_runtime = agent::runtime::Runtime::new(std::sync::Arc::new(db.clone()), db::mcp_runtime_dir());
     tauri::Builder::default()
         .manage(db)
+        .manage(mcp_runtime)
         .manage(commands::clickhouse_docs::ClickHouseDocUpdateProgressState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -80,9 +83,19 @@ pub fn run() {
             let path = path.split('?').next().unwrap_or(path);
             let path = path.split('#').next().unwrap_or(path);
             let path = if path.is_empty() { "index.html".to_string() } else { path.to_string() };
+            if let Some((mime, bytes)) = commands::sync_comparison::asset(&path) {
+                return Response::builder().status(StatusCode::OK)
+                    .header("Content-Type", mime)
+                    .header("Cache-Control","no-store")
+                    .header("Content-Security-Policy",commands::sync_comparison::POLICY)
+                    .header("X-Content-Type-Options","nosniff")
+                    .body(bytes.to_vec()).unwrap();
+            }
 
-            // Try override directory first
-            if let Some(dir) = commands::ota::override_frontend_dir(app) {
+            // Privileged MCP settings and their assets must come from this
+            // native package, even during normal frontend OTA operation.
+            if let Some(dir) = (!commands::agent::requires_bundled_asset(&path))
+                .then(|| commands::ota::override_frontend_dir(app)).flatten() {
                 let candidate = dir.join(&path);
                 if candidate.exists() && candidate.is_file() {
                     if let Ok(bytes) = std::fs::read(&candidate) {
@@ -119,7 +132,11 @@ pub fn run() {
                 .body(format!("Not found: {}", path).into_bytes())
                 .unwrap()
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(commands::sync_comparison::restrict(tauri::generate_handler![
+            commands::content::get_content_snapshot,
+            commands::agent::agent_get_settings,
+            commands::agent::agent_set_settings,
+            commands::agent::agent_rotate_credential,
             commands::settings::get_setting,
             commands::settings::set_setting,
             commands::settings::set_always_on_top,
@@ -149,6 +166,11 @@ pub fn run() {
             clipboard::open_url,
             clipboard::read_clipboard,
             commands::sync_cmd::trigger_sync,
+            commands::sync_comparison::open_sync_comparison,
+            commands::sync_comparison::read_sync_comparison,
+            commands::sync_comparison::fetch_sync_comparison,
+            commands::sync_comparison::accept_sync_comparison,
+            commands::sync_comparison::restore_sync_comparison,
             commands::sync_cmd::register_sync,
             commands::sync_cmd::check_sync_health,
             commands::sync_cmd::check_for_update,
@@ -386,8 +408,16 @@ pub fn run() {
             commands::gemma::gemma_set_default_model,
             commands::gemma::gemma_postprocess,
             commands::gemma::gemma_unload_now,
-        ])
+        ]))
         .setup(|app| {
+            let mcp_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let runtime = mcp_app.state::<agent::runtime::Runtime>();
+                match runtime.reconcile().await {
+                    Ok(status) if status.endpoint_error.is_none() => {},
+                    _ => log::warn!("Local MCP endpoint could not be started"),
+                }
+            });
             let svc = crate::whisper::service::WhisperService::new(app.handle().clone());
             app.manage(svc);
             let dsvc = crate::whisper::deepgram::DeepgramLiveService::new(app.handle().clone());
@@ -618,6 +648,9 @@ pub fn run() {
             // the file is held open. Fires on both normal quit and
             // updater-triggered restart.
             if let tauri::RunEvent::Exit = event {
+                if let Some(runtime) = app_handle.try_state::<agent::runtime::Runtime>() {
+                    tauri::async_runtime::block_on(runtime.stop());
+                }
                 if let Some(svc) = app_handle.try_state::<crate::whisper::service::WhisperService>() {
                     tauri::async_runtime::block_on(async {
                         svc.unload_now().await;

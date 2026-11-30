@@ -1,6 +1,7 @@
 use tauri::State;
 use crate::db::{DbState, queries, models::{Shortcut, SnippetTag}};
 use serde_json;
+use crate::agent::{AgentError, RecordKind, ui};
 
 #[tauri::command]
 pub fn list_shortcuts(state: State<DbState>) -> Result<Vec<Shortcut>, String> {
@@ -15,29 +16,29 @@ pub fn search_shortcuts(state: State<DbState>, query: String) -> Result<Vec<Shor
 }
 
 #[tauri::command]
-pub fn create_shortcut(state: State<DbState>, name: String, value: String, description: String, links: String, obsidian_note: Option<String>) -> Result<Shortcut, String> {
-    let conn = state.lock_recover();
+pub fn create_shortcut(state: State<DbState>, name: String, value: String, description: String, links: String, obsidian_note: Option<String>) -> Result<ui::Created<Shortcut>, AgentError> {
+    let mut conn = state.lock_recover();
     let note = obsidian_note.unwrap_or_default();
-    queries::create_shortcut(&conn, &name, &value, &description, &links, &note).map_err(|e| e.to_string())
+    ui::create(&mut conn,RecordKind::Snippet,|tx|queries::create_shortcut(tx,&name,&value,&description,&links,&note),|model|model.id)
 }
 
 #[tauri::command]
-pub fn update_shortcut(state: State<DbState>, id: i64, name: String, value: String, description: String, links: String, obsidian_note: Option<String>) -> Result<(), String> {
-    let conn = state.lock_recover();
+pub fn update_shortcut(state: State<DbState>, id: i64, name: String, value: String, description: String, links: String, obsidian_note: Option<String>, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
     let note = obsidian_note.unwrap_or_default();
-    queries::update_shortcut(&conn, id, &name, &value, &description, &links, &note).map_err(|e| e.to_string())
+    ui::commit(&mut conn,RecordKind::Snippet,id,expected_revision,|tx|queries::update_shortcut(tx,id,&name,&value,&description,&links,&note))
 }
 
 #[tauri::command]
-pub fn set_shortcut_pinned(state: State<DbState>, id: i64, is_pinned: bool) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::set_shortcut_pinned(&conn, id, is_pinned).map_err(|e| e.to_string())
+pub fn set_shortcut_pinned(state: State<DbState>, id: i64, is_pinned: bool, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Snippet,id,expected_revision,|tx|queries::set_shortcut_pinned(tx,id,is_pinned))
 }
 
 #[tauri::command]
-pub fn reorder_pinned_shortcuts(state: State<DbState>, ids: Vec<i64>) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::reorder_pinned_shortcuts(&conn, &ids).map_err(|e| e.to_string())
+pub fn reorder_pinned_shortcuts(state: State<DbState>, ids: Vec<i64>, expected_revisions:Option<Vec<ui::ExpectedRevision>>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::reordered(&mut conn,RecordKind::Snippet,&ids,expected_revisions,|tx|queries::reorder_pinned_shortcuts(tx,&ids))
 }
 
 #[tauri::command]
@@ -65,9 +66,9 @@ pub async fn open_link_window(app: tauri::AppHandle, url: String, title: String)
 }
 
 #[tauri::command]
-pub fn delete_shortcut(state: State<DbState>, id: i64) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::delete_shortcut(&conn, id).map_err(|e| e.to_string())
+pub fn delete_shortcut(state: State<DbState>, id: i64, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Snippet,id,expected_revision,|tx|queries::delete_shortcut(tx,id))
 }
 
 // ── Snippet Tags ────────────────────────────────────────────
@@ -206,6 +207,12 @@ pub fn list_obsidian_files(state: State<DbState>, vault: String) -> Result<Vec<S
 }
 
 /// Create an Obsidian note from a snippet
+#[derive(serde::Serialize)]
+pub struct ObsidianNoteCreated {
+    pub path: String,
+    pub snapshots: Vec<ui::ContentSnapshot>,
+}
+
 #[tauri::command]
 pub fn create_obsidian_note(
     state: State<DbState>,
@@ -213,8 +220,9 @@ pub fn create_obsidian_note(
     vault: String,
     folder: String,
     filename: String,
-) -> Result<String, String> {
-    let conn = state.lock_recover();
+    expected_revision: Option<String>,
+) -> Result<ObsidianNoteCreated, String> {
+    let mut conn = state.lock_recover();
     let computer_id = hostname::get().unwrap_or_default().to_string_lossy().to_string();
     let base = queries::get_setting(&conn, &computer_id, "obsidian_vaults_path")
         .map_err(|e| e.to_string())?
@@ -242,6 +250,13 @@ pub fn create_obsidian_note(
         }
     }
 
+    // Validate the DB witness before external output. Revalidate transactionally
+    // at the eventual link write too; a second process may change the snippet.
+    let current = ui::snapshot(&mut conn,RecordKind::Snippet,Some(snippet_id),None).map_err(|e|e.message)?;
+    if expected_revision.as_deref().is_some_and(|r|r!=current.record.revision)
+        || (ui::trusted_writes_enabled(&conn).map_err(|e|e.message)? && expected_revision.is_none()) {
+        return Err("Snippet changed or editor has no original revision".into());
+    }
     // Write file
     let vault_path = std::path::Path::new(&base).join(&vault);
     let folder_clean = if folder == "(root)" { "" } else { &folder };
@@ -260,10 +275,10 @@ pub fn create_obsidian_note(
     };
 
     // Update snippet's obsidian_note field
-    queries::update_shortcut_obsidian_note(&conn, snippet_id, &rel)
-        .map_err(|e| e.to_string())?;
+    let committed = ui::commit(&mut conn,RecordKind::Snippet,snippet_id,expected_revision,|tx|queries::update_shortcut_obsidian_note(tx,snippet_id,&rel))
+        .map_err(|e| format!("File exported to {} but snippet linking failed ({}): {}", file_path.display(), e.code, e.message))?;
 
-    Ok(rel)
+    Ok(ObsidianNoteCreated { path: rel, snapshots: committed.snapshots })
 }
 
 /// Read an Obsidian note content (markdown)
@@ -282,8 +297,7 @@ pub fn read_obsidian_note(state: State<DbState>, note_path: String) -> Result<St
 
 /// Link an existing note to a snippet (set obsidian_note field)
 #[tauri::command]
-pub fn link_obsidian_note(state: State<DbState>, snippet_id: i64, note_path: String) -> Result<(), String> {
-    let conn = state.lock_recover();
-    queries::update_shortcut_obsidian_note(&conn, snippet_id, &note_path)
-        .map_err(|e| e.to_string())
+pub fn link_obsidian_note(state: State<DbState>, snippet_id: i64, note_path: String, expected_revision:Option<String>) -> Result<ui::Commit, AgentError> {
+    let mut conn = state.lock_recover();
+    ui::commit(&mut conn,RecordKind::Snippet,snippet_id,expected_revision,|tx|queries::update_shortcut_obsidian_note(tx,snippet_id,&note_path))
 }

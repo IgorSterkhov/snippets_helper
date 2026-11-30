@@ -2634,7 +2634,7 @@ async function shareActivePlan(plan) {
   }
   try {
     const saved = await saveActivePlanHeaderFromDom();
-    await call('trigger_sync');
+    await call('trigger_sync', {reportPaused:true});
     await loadAll(state.activePlanId);
     const active = state.plans.find((item) => planId(item) === state.activePlanId) || saved || plan;
     await openShareLinkModal({

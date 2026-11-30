@@ -27,7 +27,7 @@ export async function openShareLinkModal({
   onBeforeCreate,
   syncBeforeCreate = true,
 }) {
-  if (!itemUuid) {
+  if (!itemUuid && !onBeforeCreate) {
     showToast('Save item before sharing', 'error');
     return;
   }
@@ -35,23 +35,35 @@ export async function openShareLinkModal({
   let link = null;
   let telegraphPage = null;
   const supportsTelegraph = itemType === 'note' || itemType === 'shortcut';
-  try {
-    const requests = [call('get_share_link', { itemType, itemUuid })];
-    if (supportsTelegraph) requests.push(call('get_telegraph_page', { itemType, itemUuid }));
-    const [linkResult, telegraphResult] = await Promise.allSettled(requests);
-    if (linkResult.status === 'rejected') throw linkResult.reason;
-    link = linkResult.value;
-    telegraphPage = supportsTelegraph && telegraphResult?.status === 'fulfilled'
-      ? telegraphResult.value
-      : null;
-  } catch (err) {
-    showShareError(
-      'Share link load failed',
-      'The share dialog could not load link status from the sync API.',
-      err,
-      { stage: 'load' },
-    );
-    return;
+  async function publishArgs() {
+    const args = {itemType,itemUuid};
+    if (supportsTelegraph) {
+      const ready = await call('trigger_sync',args);
+      if (!ready?.publication_guard) throw Error('The desktop app could not verify this version for publication. Update the desktop app and sync again.');
+      return {...args,publicationGuard:ready.publication_guard};
+    }
+    if (syncBeforeCreate) await call('trigger_sync',{reportPaused:true});
+    return args;
+  }
+  if (itemUuid) {
+    try {
+      const requests = [call('get_share_link', { itemType, itemUuid })];
+      if (supportsTelegraph) requests.push(call('get_telegraph_page', { itemType, itemUuid }));
+      const [linkResult, telegraphResult] = await Promise.allSettled(requests);
+      if (linkResult.status === 'rejected') throw linkResult.reason;
+      link = linkResult.value;
+      telegraphPage = supportsTelegraph && telegraphResult?.status === 'fulfilled'
+        ? telegraphResult.value
+        : null;
+    } catch (err) {
+      showShareError(
+        'Share link load failed',
+        'The share dialog could not load link status from the sync API.',
+        err,
+        { stage: 'load' },
+      );
+      return;
+    }
   }
 
   const overlay = document.createElement('div');
@@ -144,10 +156,7 @@ export async function openShareLinkModal({
           if (updated?.itemUuid) itemUuid = updated.itemUuid;
           if (updated?.title) title = updated.title;
         }
-        if (syncBeforeCreate) {
-          await call('trigger_sync');
-        }
-        telegraphPage = await call('publish_telegraph_page', { itemType, itemUuid });
+        telegraphPage = await call('publish_telegraph_page', await publishArgs());
         await copyText(telegraphPage.url);
         showToast('Telegra.ph page published and copied', 'success');
         renderTelegraphSection();
@@ -190,10 +199,7 @@ export async function openShareLinkModal({
           if (updated?.itemUuid) itemUuid = updated.itemUuid;
           if (updated?.title) title = updated.title;
         }
-        if (syncBeforeCreate) {
-          await call('trigger_sync');
-        }
-        link = await call('create_share_link', { itemType, itemUuid });
+        link = await call('create_share_link', await publishArgs());
         await copyText(link.public_url);
         showToast('Public link created and copied', 'success');
         if (onChange) onChange(link);

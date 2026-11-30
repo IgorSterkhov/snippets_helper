@@ -1,0 +1,21 @@
+:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}
+body{margin:0;background:Canvas;color:CanvasText}
+.comparison{padding:18px;max-width:1100px;margin:auto;color:inherit}
+.comparison header,.comparison-sides,.comparison-list{display:flex;gap:12px}
+.comparison header{align-items:center;justify-content:space-between}
+.comparison h1,.comparison h2,.comparison h3,.comparison h4,.comparison pre{margin:0}
+.comparison h1{font-size:1.45rem}.comparison h2{font-size:1.15rem;margin:18px 0 10px}
+.comparison h3{font-size:1rem}.comparison h4,.comparison-kind{font-size:.8rem}
+.comparison-help,.comparison-kind{opacity:.75}
+.comparison-list{flex-direction:column;gap:3px;max-height:200px;overflow:auto}
+.comparison button{font:inherit;color:inherit;cursor:pointer}
+.comparison-list button{display:flex;align-items:baseline;gap:12px;text-align:left;padding:6px 9px;overflow-wrap:anywhere}
+.comparison-list [aria-current=true]{border-inline-start:4px solid Highlight}
+.comparison-side{flex:1 1 0;min-width:0;border-top:2px solid GrayText;padding-top:8px}
+.comparison-field{padding:6px 8px;border-inline-start:3px solid transparent}
+.comparison-field.changed{border-color:Highlight;background:color-mix(in srgb,Highlight 8%,transparent)}
+.comparison pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.resolution-action{border-top:1px solid GrayText;margin-top:16px;padding-top:12px}
+.resolution-action button+button{margin-inline-start:8px}
+.comparison-field pre{max-height:22rem;overflow:auto}
+@media(max-width:650px){.comparison-sides{flex-direction:column}.comparison{padding:12px}}
