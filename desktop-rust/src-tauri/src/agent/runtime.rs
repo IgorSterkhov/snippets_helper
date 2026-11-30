@@ -7,6 +7,8 @@ use std::{io, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub(crate) use permissions::SelectableFolder;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SettingsInput {
@@ -25,10 +27,17 @@ pub(crate) struct SettingsStatus {
     pub endpoint_error: Option<&'static str>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct IssuedCredential {
     pub token: String,
+    #[cfg(test)]
     pub status: SettingsStatus,
+}
+
+pub(crate) struct SettingsView {
+    pub status: SettingsStatus,
+    pub folders: Vec<SelectableFolder>,
+    pub folders_truncated: bool,
+    pub language: &'static str,
 }
 
 struct Running {
@@ -61,10 +70,30 @@ impl Runtime {
         }
     }
 
+    #[cfg(test)]
     pub async fn status(&self) -> Result<SettingsStatus, AgentError> {
         let lifecycle = self.state.lock().await;
         let (access, profile) = self.load()?;
         Ok(status_of(&lifecycle, access, profile))
+    }
+
+    pub async fn view(&self, computer: &str) -> Result<SettingsView, AgentError> {
+        let lifecycle = self.state.lock().await;
+        ensure_open(&lifecycle)?;
+        let mut conn = self.db.lock_recover();
+        let tx = conn.transaction()?;
+        let (access, profile) = load_access(&tx)?;
+        let (folders, folders_truncated) = permissions::folder_choices(&tx, &access.folders)?;
+        let language = match crate::db::queries::get_setting(&tx, computer, "ui_language")?.as_deref() {
+            Some("ru") => "ru",
+            _ => "en",
+        };
+        Ok(SettingsView {
+            status: status_of(&lifecycle, access, profile),
+            folders,
+            folders_truncated,
+            language,
+        })
     }
 
     /// Restore the configured service on startup. Failure to bind is a status,
@@ -100,7 +129,7 @@ impl Runtime {
         if let Some(running) = lifecycle.running.as_ref() {
             running.endpoint.revoke_clients();
         }
-        let status = self
+        let _status = self
             .apply(
                 &mut lifecycle,
                 permissions::StoredAccess {
@@ -110,7 +139,19 @@ impl Runtime {
                 profile,
             )
             .await;
-        Ok(IssuedCredential { token, status })
+        Ok(IssuedCredential {
+            token,
+            #[cfg(test)]
+            status: _status,
+        })
+    }
+
+    pub async fn revoke(&self) -> Result<SettingsStatus, AgentError> {
+        let mut lifecycle = self.state.lock().await;
+        ensure_open(&lifecycle)?;
+        self.claim_management(&mut lifecycle)?;
+        permissions::revoke(&mut self.db.lock_recover())?;
+        self.reconcile_locked(&mut lifecycle).await
     }
 
     /// Stop accepting at actual application exit, without clearing the saved
@@ -139,18 +180,7 @@ impl Runtime {
     fn load(&self) -> Result<(permissions::StoredAccess, Uuid), AgentError> {
         let mut conn = self.db.lock_recover();
         let tx = conn.transaction()?;
-        let access = permissions::settings(&tx)?;
-        let profile: String = tx.query_row(
-            "SELECT profile_uuid FROM agent_local_profile WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
-        let uuid = Uuid::parse_str(&profile)
-            .map_err(|_| AgentError::new("settings", "Invalid local MCP profile"))?;
-        if uuid.to_string() != profile {
-            return Err(AgentError::new("settings", "Invalid local MCP profile"));
-        }
-        Ok((access, uuid))
+        load_access(&tx)
     }
 
     // Separate from the endpoint so the very first enable/issue sequence,
@@ -251,6 +281,21 @@ impl Runtime {
             profile,
         })
     }
+}
+
+fn load_access(conn: &rusqlite::Connection) -> Result<(permissions::StoredAccess, Uuid), AgentError> {
+    let access = permissions::settings(conn)?;
+    let profile: String = conn.query_row(
+        "SELECT profile_uuid FROM agent_local_profile WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    let uuid = Uuid::parse_str(&profile)
+        .map_err(|_| AgentError::new("settings", "Invalid local MCP profile"))?;
+    if uuid.to_string() != profile {
+        return Err(AgentError::new("settings", "Invalid local MCP profile"));
+    }
+    Ok((access, uuid))
 }
 
 fn ensure_open(lifecycle: &Lifecycle) -> Result<(), AgentError> {

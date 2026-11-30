@@ -1,5 +1,5 @@
 use tauri::{Manager, WindowEvent};
-use tauri::http::{Response, StatusCode};
+use tauri::http::{Method, Response, StatusCode};
 
 mod db;
 mod agent;
@@ -72,6 +72,25 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .register_uri_scheme_protocol("khmcp", |ctx, req| {
+            if ctx.webview_label() == commands::agent::LABEL
+                && req.method() == Method::GET
+                && req.uri().query().is_none()
+            {
+                if let Some((mime, bytes)) = commands::agent::asset(req.uri().path()) {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("Content-Type", mime)
+                        .header("Content-Security-Policy", commands::agent::POLICY)
+                        .header("Cache-Control", "no-store")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("X-Frame-Options", "DENY")
+                        .header("Referrer-Policy", "no-referrer")
+                        .body(bytes.to_vec()).unwrap();
+                }
+            }
+            Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap()
+        })
         .register_uri_scheme_protocol("khapp", |ctx, req| {
             let app = ctx.app_handle();
             let uri = req.uri().to_string();
@@ -92,10 +111,11 @@ pub fn run() {
                     .body(bytes.to_vec()).unwrap();
             }
 
-            // Privileged MCP settings and their assets must come from this
-            // native package, even during normal frontend OTA operation.
-            if let Some(dir) = (!commands::agent::requires_bundled_asset(&path))
-                .then(|| commands::ota::override_frontend_dir(app)).flatten() {
+            if commands::agent::reserved_asset(&path) {
+                return Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap();
+            }
+
+            if let Some(dir) = commands::ota::override_frontend_dir(app) {
                 let candidate = dir.join(&path);
                 if candidate.exists() && candidate.is_file() {
                     if let Ok(bytes) = std::fs::read(&candidate) {
@@ -132,11 +152,13 @@ pub fn run() {
                 .body(format!("Not found: {}", path).into_bytes())
                 .unwrap()
         })
-        .invoke_handler(commands::sync_comparison::restrict(tauri::generate_handler![
+        .invoke_handler(commands::agent::restrict(commands::sync_comparison::restrict(tauri::generate_handler![
             commands::content::get_content_snapshot,
+            commands::agent::open_mcp_settings,
             commands::agent::agent_get_settings,
             commands::agent::agent_set_settings,
             commands::agent::agent_rotate_credential,
+            commands::agent::agent_revoke_credential,
             commands::settings::get_setting,
             commands::settings::set_setting,
             commands::settings::set_always_on_top,
@@ -408,7 +430,7 @@ pub fn run() {
             commands::gemma::gemma_set_default_model,
             commands::gemma::gemma_postprocess,
             commands::gemma::gemma_unload_now,
-        ]))
+        ])))
         .setup(|app| {
             let mcp_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

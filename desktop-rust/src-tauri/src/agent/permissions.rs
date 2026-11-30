@@ -2,6 +2,7 @@
 use super::{store, AccessPolicy, AgentError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use serde::Serialize;
 use std::collections::BTreeSet;
 #[cfg(test)]
 use subtle::ConstantTimeEq;
@@ -23,6 +24,48 @@ pub(super) struct StoredAccess {
     pub modules: Vec<String>,
     pub folders: Vec<String>,
     pub has_credential: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SelectableFolder {
+    pub uuid: String,
+    name: String,
+    parent_name: Option<String>,
+}
+
+pub(super) fn folder_choices(
+    conn: &Connection,
+    saved: &[String],
+) -> Result<(Vec<SelectableFolder>, bool), AgentError> {
+    // Put previously selected live folders first so none disappear at the
+    // cap. A UUID that refers to two rows (even a tombstone) is ambiguous.
+    let mut stmt = conn.prepare(
+        "SELECT f.uuid,
+                CASE WHEN octet_length(f.name)<=8192 THEN substr(f.name,1,200) ELSE '…' END,
+                CASE WHEN octet_length(p.name)<=8192 THEN substr(p.name,1,200) END
+         FROM note_folders f LEFT JOIN note_folders p ON p.id=f.parent_id AND p.sync_status!='deleted'
+         WHERE f.sync_status!='deleted' AND octet_length(f.uuid)=36 AND length(f.uuid)=36
+           AND substr(f.uuid,9,1)='-' AND substr(f.uuid,14,1)='-'
+           AND substr(f.uuid,19,1)='-' AND substr(f.uuid,24,1)='-'
+           AND length(replace(f.uuid,'-',''))=32
+           AND replace(f.uuid,'-','') NOT GLOB '*[^0-9a-f]*'
+           AND f.uuid IN (SELECT uuid FROM note_folders GROUP BY uuid HAVING count(*)=1)
+         ORDER BY (f.uuid IN (SELECT value FROM json_each(?1))) DESC, f.sort_order,
+                  substr(f.name,1,200) COLLATE NOCASE, f.uuid
+         LIMIT ?2",
+    )?;
+    let mut folders = stmt
+        .query_map(params![serde_json::to_string(saved)?, (MAX_FOLDERS + 1) as i64], |row| {
+            Ok(SelectableFolder {
+                uuid: row.get(0)?,
+                name: row.get(1)?,
+                parent_name: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let truncated = folders.len() > MAX_FOLDERS;
+    folders.truncate(MAX_FOLDERS);
+    Ok((folders, truncated))
 }
 
 pub(super) fn settings(conn: &Connection) -> Result<StoredAccess, AgentError> {
@@ -93,6 +136,17 @@ pub(super) fn configure(
 ) -> Result<(), AgentError> {
     validate_scopes(modules, folders)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if enabled && !folders.is_empty() {
+        let (choices, _) = folder_choices(&tx, &settings(&tx)?.folders)?;
+        if !modules.iter().any(|m| m == "notes")
+            || folders.iter().any(|uuid| !choices.iter().any(|row| &row.uuid == uuid))
+        {
+            return Err(AgentError::new(
+                "folder_selection_changed",
+                "Available folders changed; reload MCP settings before saving",
+            ));
+        }
+    }
     tx.execute(
         "INSERT INTO agent_mcp_access(singleton,enabled,modules,note_folders) VALUES(1,?1,?2,?3)
          ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled,modules=excluded.modules,
@@ -106,6 +160,15 @@ pub(super) fn configure(
         ],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Invalidate the credential without altering module or folder selections.
+pub(super) fn revoke(conn: &mut Connection) -> Result<(), AgentError> {
+    conn.execute(
+        "UPDATE agent_mcp_access SET credential_id=NULL,secret_hash=NULL WHERE singleton=1",
+        [],
+    )?;
     Ok(())
 }
 

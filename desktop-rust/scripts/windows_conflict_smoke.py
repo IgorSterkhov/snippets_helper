@@ -1,7 +1,7 @@
 """Destructive scenarios are confined to a fresh GitHub-hosted Windows QA VM.
 
-Launch the actual unpackaged executable, with WebView2 and a loopback TLS peer.
-No installer, public links, real accounts, shared certificates or user profiles.
+Launch the application with WebView2 and a loopback TLS peer. Packaged runs
+also check the disposable NSIS install. No real accounts or user profiles.
 """
 import contextlib
 import ctypes
@@ -191,6 +191,7 @@ def app(pw, exe, tmp, session):
 
 
 def page_named(browser, name):
+    host = "khmcp.localhost" if name == "mcp-settings.html" else "khapp.localhost"
     end = time.monotonic() + 30
     loop = browser.new_browser_cdp_session()
     try:
@@ -198,7 +199,7 @@ def page_named(browser, name):
             loop.send("Browser.getVersion")  # pump sync Playwright's event queue
             for context in browser.contexts:
                 for page in context.pages:
-                    if page.url == f"http://khapp.localhost/{name}":
+                    if page.url == f"http://{host}/{name}":
                         return page
             time.sleep(.15)
     finally:
@@ -296,7 +297,6 @@ if __name__ == "__main__":
             frames = [f"{sources[Path(f.filename).resolve()]}:{f.lineno}"
                       for f in traceback.extract_tb(exc.__traceback__) if Path(f.filename).resolve() in sources]
             print("::error::Windows fixture failed at " + " -> ".join(frames), flush=True)
-            import re
             if re.fullmatch(r"Windows installer acceptance failed at fixture I[0-9]{3}", str(exc)):
                 print("::error::" + str(exc), flush=True)
         raise

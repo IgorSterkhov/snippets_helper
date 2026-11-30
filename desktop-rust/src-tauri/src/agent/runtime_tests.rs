@@ -70,6 +70,65 @@ async fn mcp_runtime_default_requires_issue_and_runs_on_restart() {
 }
 
 #[tokio::test]
+async fn settings_revoke_keeps_scopes_but_rejects_the_previous_credential() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("mcp");
+    let db = Arc::new(DbState::new(init_test_db()));
+    let runtime = Runtime::new(db.clone(), Some(dir.clone()));
+    runtime.configure(config(true)).await.unwrap();
+    let first = runtime.rotate().await.unwrap();
+    let revoked = runtime.revoke().await.unwrap();
+    assert!(revoked.enabled && !revoked.has_credential && revoked.endpoint.is_none());
+    assert_eq!(revoked.modules, vec!["snippets"]);
+    assert!(UnixStream::connect(dir.join("mcp.sock")).await.is_err());
+    let second = runtime.rotate().await.unwrap();
+    let conn = db.lock_recover();
+    assert!(super::permissions::authenticate(&conn, &first.token).is_err());
+    assert!(super::permissions::authenticate(&conn, &second.token).is_ok());
+}
+
+#[tokio::test]
+async fn settings_only_save_currently_selectable_folders_and_do_not_lose_saved_rows_at_cap() {
+    use crate::db::queries::create_note_folder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("mcp");
+    let db = Arc::new(DbState::new(init_test_db()));
+    let last = create_note_folder(&db.lock_recover(), "Работа 🦀", 999, None).unwrap();
+    let runtime = Runtime::new(db.clone(), Some(dir));
+    let save = |folder| SettingsInput {
+        enabled: true,
+        modules: vec!["notes".into()],
+        note_folder_uuids: vec![folder],
+    };
+    runtime.configure(save(last.uuid.clone())).await.unwrap();
+    let mut extra = String::new();
+    {
+        let conn = db.lock_recover();
+        for n in 0..512 {
+            extra = create_note_folder(&conn, &format!("folder {n}"), n, None).unwrap().uuid;
+        }
+    }
+    let view = runtime.view("test").await.unwrap();
+    assert!(view.folders_truncated);
+    assert_eq!(view.folders.len(), 512);
+    assert_eq!(view.folders[0].uuid, last.uuid);
+    assert!(!view.folders.iter().any(|row| row.uuid == extra));
+    assert!(runtime.configure(save(extra)).await.is_err());
+    db.lock_recover()
+        .execute("UPDATE note_folders SET sync_status='deleted' WHERE id=?1", [last.id])
+        .unwrap();
+    assert!(!runtime.view("test").await.unwrap().folders.iter().any(|row| row.uuid == last.uuid));
+    assert!(runtime.configure(save(last.uuid.clone())).await.is_err());
+    let disabled = runtime
+        .configure(SettingsInput { enabled: false, ..save(last.uuid.clone()) })
+        .await
+        .unwrap();
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.note_folder_uuids, vec![last.uuid]);
+}
+
+#[tokio::test]
 async fn mcp_runtime_recovers_stale_socket_but_never_displaces_live_or_non_socket_paths() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap().join("mcp");

@@ -357,6 +357,9 @@ def _run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named
                 bridge.close()
 
     print("PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.")
+    from windows_mcp_settings_smoke import run_settings_acceptance
+    run_settings_acceptance(pw=pw, installed_app=installed_app, installed_bridge=installed_bridge,
+                            db=db, tmp=tmp, fixture=fixture, app=app, page_named=page_named)
 
 
 def run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named):

@@ -1,0 +1,432 @@
+const MODULES = ['notes', 'tasks', 'snippets'];
+const COPY = {
+  en: {
+    title: 'Local MCP', readOnly: 'READ ONLY', intro: 'Connect Codex to selected Keyboard Helper data on this device. Keep the app running; it can stay in the tray.',
+    loading: 'Loading connection…', disabled: 'Disabled', needsKey: 'Enabled · credential required',
+    unavailable: 'Enabled · endpoint unavailable', ready: 'Enabled · ready', refresh: 'Refresh',
+    scope: '1. Read permissions', notes: 'Notes', tasks: 'Tasks', snippets: 'Snippets', modules: 'Modules',
+    folders: 'Allowed Notes folders', exact: 'Only checked folders are shared; subfolders must be selected separately.',
+    empty: 'No live Notes folders to select.', noName: 'Unnamed folder',
+    limited: 'Only the first 512 selectable folders are shown. Previously allowed live folders are shown first.',
+    missing: 'Some saved folders are no longer selectable. Saving updates the selection to the folders shown.',
+    enable: 'Enable read access', save: 'Save read permissions', disable: 'Disable access',
+    credential: '2. Client credential', issue: 'Issue credential', rotate: 'Rotate credential', revoke: 'Revoke credential',
+    needEnable: 'Save read permissions and enable access first.',
+    oneTime: 'The credential is only available in this window when issued. If lost, rotate it.',
+    clipboardWarning: 'Copying can leave the credential in your clipboard history. Keep it private and clear it from clipboard history after use.',
+    reveal: 'Reveal new credential', hide: 'Hide credential', copyToken: 'Copy credential',
+    setup: '3. Native Codex setup', unavailableSetup: 'The installed helper could not be verified. Use a native install with keyboard-helper-mcp beside the app.',
+    noSetup: 'Issue a credential and wait for the local endpoint before copying setup.',
+    unsaved: 'Save or revert permission changes before copying setup.',
+    toml: 'Add this block to your Codex config.toml (in .codex under your home directory, or in CODEX_HOME if set). Edit an existing keyboard_helper entry instead of adding it twice.',
+    copySetup: 'Copy Codex setup', onlyWindows: 'For native Windows Codex only. This setup is not a WSL configuration.',
+    privateEnv: 'Pass KEYBOARD_HELPER_MCP_TOKEN only to the process that launches Codex. Do not save it in config.toml, startup files, or global environment settings.',
+    windowsEnv: "In a native PowerShell session, run `$env:KEYBOARD_HELPER_MCP_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'MCP credential' -AsSecureString)).Password`. Then start a new native Codex process from that same shell so it inherits the variable (exit any already-running instance). After Codex exits, run `Remove-Item Env:KEYBOARD_HELPER_MCP_TOKEN`.",
+    unixEnv: "In a private Bash or Zsh session, run `read -rs KEYBOARD_HELPER_MCP_TOKEN` and enter the credential. Then run `export KEYBOARD_HELPER_MCP_TOKEN` and start a new native Codex process from that shell (exit any already-running instance). After Codex exits, run `unset KEYBOARD_HELPER_MCP_TOKEN`.",
+    cancel: 'Cancel', confirmRotate: 'The old credential stops working immediately. You will need to restart Codex with the new credential.',
+    confirmRevoke: 'The credential stops working immediately and active connections are closed. Read permissions remain selected.',
+    confirmDisable: 'This closes client connections and revokes the credential. Your read selections are kept for review.',
+    copied: 'Copied.', manual: 'Automatic copy is unavailable. The text is selected; use your normal Copy shortcut.',
+    changed: 'The connection or permission view changed. Review it before copying the setup again.',
+    folderChanged: 'Selectable folders changed. Refresh and review read permissions before saving.',
+    failed: 'Could not complete the request. Refresh the connection and try again.',
+  },
+  ru: {
+    title: 'Локальный MCP', readOnly: 'ТОЛЬКО ЧТЕНИЕ', intro: 'Подключите Codex к выбранным данным Keyboard Helper на этом устройстве. Приложение должно работать; его можно свернуть в трей.',
+    loading: 'Загрузка подключения…', disabled: 'Отключён', needsKey: 'Включён · нужен ключ',
+    unavailable: 'Включён · локальный канал недоступен', ready: 'Включён · готов', refresh: 'Обновить',
+    scope: '1. Разрешения на чтение', notes: 'Заметки', tasks: 'Задачи', snippets: 'Сниппеты', modules: 'Модули',
+    folders: 'Разрешённые папки заметок', exact: 'Доступны только отмеченные папки. Вложенные папки нужно отмечать отдельно.',
+    empty: 'Нет доступных папок заметок.', noName: 'Папка без названия',
+    limited: 'Отображаются первые 512 доступных папок. Ранее выбранные действующие папки показаны первыми.',
+    missing: 'Некоторые сохранённые папки недоступны. После сохранения останутся только отмеченные папки из списка.',
+    enable: 'Включить чтение', save: 'Сохранить разрешения', disable: 'Отключить доступ',
+    credential: '2. Ключ клиента', issue: 'Выпустить ключ', rotate: 'Заменить ключ', revoke: 'Отозвать ключ',
+    needEnable: 'Сначала выберите разрешения и включите доступ.',
+    oneTime: 'Новый ключ доступен в этом окне один раз после выпуска. Если он потерян, выпустите новый.',
+    clipboardWarning: 'Копия ключа может остаться в истории буфера обмена. Не передавайте ключ другим и удалите его из истории после использования.',
+    reveal: 'Показать новый ключ', hide: 'Скрыть ключ', copyToken: 'Скопировать ключ',
+    setup: '3. Настройка нативного Codex', unavailableSetup: 'Не удалось проверить установленный helper. Нужна нативная сборка с keyboard-helper-mcp рядом с приложением.',
+    noSetup: 'Выпустите ключ и дождитесь запуска локального канала, чтобы скопировать настройки.',
+    unsaved: 'Сохраните или отмените изменения разрешений перед копированием.',
+    toml: 'Добавьте блок в config.toml Codex (в папке .codex домашнего каталога или в CODEX_HOME, если он задан). Если запись keyboard_helper уже есть, измените её вместо добавления второй.',
+    copySetup: 'Скопировать настройки Codex', onlyWindows: 'Только для нативного Codex в Windows. Этот блок не предназначен для WSL.',
+    privateEnv: 'Передавайте KEYBOARD_HELPER_MCP_TOKEN только процессу, который запускает Codex. Не сохраняйте ключ в config.toml, файлах запуска или глобальных переменных среды.',
+    windowsEnv: "В нативной сессии PowerShell выполните `$env:KEYBOARD_HELPER_MCP_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Ключ MCP' -AsSecureString)).Password`. Запустите новый нативный процесс Codex из той же сессии, чтобы он унаследовал переменную (завершите уже запущенный экземпляр). После выхода выполните `Remove-Item Env:KEYBOARD_HELPER_MCP_TOKEN`.",
+    unixEnv: 'В приватной сессии Bash или Zsh выполните `read -rs KEYBOARD_HELPER_MCP_TOKEN` и введите ключ. Затем выполните `export KEYBOARD_HELPER_MCP_TOKEN` и запустите новый нативный процесс Codex из этой же сессии (завершите уже запущенный экземпляр). После выхода выполните `unset KEYBOARD_HELPER_MCP_TOKEN`.',
+    cancel: 'Отмена', confirmRotate: 'Старый ключ немедленно перестанет работать. Нужно будет перезапустить Codex с новым ключом.',
+    confirmRevoke: 'Ключ немедленно перестанет работать, активные подключения будут закрыты. Разрешения на чтение сохранятся.',
+    confirmDisable: 'Подключения будут закрыты, а ключ отозван. Выбор разрешений сохранится для просмотра.',
+    copied: 'Скопировано.', manual: 'Автоматическое копирование недоступно. Текст выделен — скопируйте его обычным сочетанием клавиш.',
+    changed: 'Подключение или разрешения изменились. Проверьте их перед повторным копированием настроек.',
+    folderChanged: 'Список доступных папок изменился. Обновите окно и проверьте разрешения перед сохранением.',
+    failed: 'Не удалось выполнить запрос. Обновите подключение и повторите попытку.',
+  },
+};
+
+function node(tag, text, className) {
+  const result = document.createElement(tag);
+  if (text != null) result.textContent = text;
+  if (className) result.className = className;
+  return result;
+}
+
+function testId(element, name) {
+  element.dataset.testid = `mcp-${name}`;
+  return element;
+}
+
+function button(label, id, action, { disabled = false, kind = '' } = {}) {
+  const b = testId(node('button', label, kind && `mcp-${kind}`), id);
+  b.type = 'button';
+  b.disabled = disabled;
+  b.addEventListener('click', action);
+  return b;
+}
+
+function checkbox(label, id, value, checked, changed) {
+  const wrapper = node('label');
+  const input = testId(node('input'), id);
+  input.type = 'checkbox';
+  input.value = value;
+  input.checked = checked;
+  input.addEventListener('change', () => changed(input.checked));
+  wrapper.append(input, node('span', label));
+  return wrapper;
+}
+
+function settingsKey(settings) {
+  return JSON.stringify([
+    settings.enabled,
+    [...settings.modules].sort(),
+    [...settings.note_folder_uuids].sort(),
+  ]);
+}
+
+function selectedFolderKey(view) {
+  const byId = new Map(view.folders.map(folder => [folder.uuid, folder]));
+  return JSON.stringify([...view.status.note_folder_uuids].sort().map(uuid => {
+    const folder = byId.get(uuid);
+    return folder ? [uuid, folder.name, folder.parent_name] : [uuid];
+  }));
+}
+
+function sameConnection(before, fresh) {
+  return before.setup === fresh.setup &&
+    before.status.has_credential === fresh.status.has_credential &&
+    before.status.endpoint === fresh.status.endpoint &&
+    settingsKey(before.status) === settingsKey(fresh.status) &&
+    selectedFolderKey(before) === selectedFolderKey(fresh);
+}
+
+export function renderAgentSettings(root, invoke) {
+  let language = 'en', view = null, draft = null, busy = false, closed = false;
+  let token = '', revealed = false, error = '', generation = 0;
+  const i18n = () => COPY[language];
+  root.classList.add('mcp-panel');
+
+  async function readView() {
+    return JSON.parse(await invoke('agent_get_settings'));
+  }
+
+  function clearToken() {
+    token = '';
+    revealed = false;
+    const input = root.querySelector('[data-testid=mcp-token]');
+    if (input) input.value = '';
+  }
+
+  function adopt(next) {
+    const live = new Set(next.folders.map(folder => folder.uuid));
+    language = next.language === 'ru' ? 'ru' : 'en';
+    view = next;
+    draft = {
+      enabled: next.status.enabled,
+      modules: [...next.status.modules],
+      note_folder_uuids: next.status.note_folder_uuids.filter(uuid => live.has(uuid)),
+    };
+    if (root.id === 'mcp-settings') {
+      document.documentElement.lang = language;
+      document.title = `${i18n().title} · Keyboard Helper`;
+    }
+  }
+
+  function editSet(field, value, checked) {
+    generation++;
+    const values = new Set(draft[field]);
+    if (checked) values.add(value);
+    else values.delete(value);
+    draft[field] = [...values];
+    render();
+  }
+
+  async function perform(command, args, clears = false) {
+    if (busy || closed) return;
+    generation++;
+    if (clears) clearToken();
+    busy = true;
+    error = '';
+    render();
+    try {
+      let issued;
+      if (command) issued = await invoke(command, args);
+      const next = await readView();
+      if (!closed) {
+        adopt(next);
+        if (command === 'agent_rotate_credential' && next.status.has_credential &&
+            typeof issued === 'string' && /^[0-9a-f]{64}$/.test(issued)) {
+          token = issued;
+        }
+      }
+    } catch (reason) {
+      clearToken();
+      view = null;
+      error = reason?.code === 'folder_selection_changed' ? 'folderChanged' : 'failed';
+    } finally {
+      busy = false;
+      if (!closed) render();
+    }
+  }
+
+  function confirm(label, message, action) {
+    const t = i18n();
+    const dialog = node('dialog');
+    const actions = node('div', null, 'mcp-actions');
+    const cancel = button(t.cancel, 'cancel', () => dialog.close());
+    cancel.autofocus = true;
+    actions.append(cancel, button(label, 'confirm', () => {
+      dialog.close();
+      action();
+    }, { kind: 'danger' }));
+    const heading = node('h2', label);
+    heading.id = 'mcp-confirm-title';
+    dialog.setAttribute('aria-labelledby', heading.id);
+    dialog.append(heading, node('p', message), actions);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    root.append(dialog);
+    dialog.showModal();
+  }
+
+  function notify(key) {
+    const field = root.querySelector('[data-testid=mcp-feedback]');
+    if (field) field.textContent = i18n()[key];
+  }
+
+  async function copyInput(input) {
+    if (!input?.value || closed) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(input.value);
+      if (!closed) notify('copied');
+    } catch {
+      if (!input.isConnected || !input.value || closed) return;
+      input.focus();
+      input.select();
+      notify('manual');
+    }
+  }
+
+  async function copySetup() {
+    const before = view;
+    const reviewed = generation;
+    if (busy || !before?.setup || settingsKey(before.status) !== settingsKey(draft)) return;
+    try {
+      const fresh = await readView();
+      if (closed || busy || view !== before || generation !== reviewed) return;
+      if (!sameConnection(before, fresh)) {
+        clearToken();
+        adopt(fresh);
+        error = 'changed';
+        render();
+        return;
+      }
+      await copyInput(root.querySelector('[data-testid=mcp-setup]'));
+    } catch {
+      if (closed || busy || view !== before || generation !== reviewed) return;
+      clearToken();
+      view = null;
+      error = 'failed';
+      render();
+    }
+  }
+
+  function render() {
+    if (closed) return;
+    const t = i18n();
+    const focused = root.contains(document.activeElement) ? document.activeElement : null;
+    const scroll = root.querySelector('.mcp-folders')?.scrollTop;
+    const status = view?.status;
+    const statusLabel = !status ? (busy ? t.loading : '—')
+      : !status.enabled ? t.disabled : !status.has_credential ? t.needsKey
+      : !status.endpoint ? t.unavailable : t.ready;
+    const header = node('header', null, 'mcp-header');
+    const state = testId(node('span', statusLabel, 'mcp-badge'), 'status');
+    state.setAttribute('role', 'status');
+    header.append(node('h1', t.title), state);
+    root.replaceChildren(header, node('p', `${t.readOnly} · ${t.intro}`, 'mcp-muted'));
+    const feedback = testId(node('p', null, 'mcp-muted'), 'feedback');
+    feedback.setAttribute('role', 'status');
+    const errorLine = testId(node('p', error ? t[error] : null, 'mcp-error'), 'error');
+    errorLine.setAttribute('role', 'alert');
+    errorLine.hidden = !error;
+    root.append(errorLine, feedback);
+    if (!status) {
+      if (!busy) root.append(button(t.refresh, 'refresh', () => perform()));
+      return;
+    }
+
+    const pending = { ...draft, note_folder_uuids: draft.modules.includes('notes') ? draft.note_folder_uuids : [] };
+    const changed = settingsKey(pending) !== settingsKey(status);
+    const hasReadScope = pending.modules.some(module => module !== 'notes' || pending.note_folder_uuids.length);
+    const scoped = node('section');
+    scoped.append(node('h2', t.scope));
+    const modules = node('fieldset', null, 'mcp-modules');
+    modules.disabled = busy;
+    modules.append(node('legend', t.modules));
+    for (const module of MODULES) {
+      modules.append(checkbox(t[module], `module-${module}`, module,
+        draft.modules.includes(module), checked => editSet('modules', module, checked)));
+    }
+    scoped.append(modules);
+
+    if (draft.modules.includes('notes')) {
+      const folders = node('fieldset');
+      folders.disabled = busy;
+      folders.append(node('legend', t.folders), node('p', t.exact, 'mcp-muted'));
+      if (!view.folders.length) folders.append(node('p', t.empty, 'mcp-muted'));
+      else {
+        const list = node('div', null, 'mcp-folders');
+        const names = view.folders.map(folder =>
+          [folder.parent_name, folder.name || t.noName].filter(Boolean).join(' / '));
+        const counts = new Map();
+        for (const label of names) counts.set(label, (counts.get(label) || 0) + 1);
+        view.folders.forEach((folder, index) => {
+          let label = names[index];
+          if (counts.get(label) > 1) label += ` · ${folder.uuid}`;
+          list.append(checkbox(label, 'folder', folder.uuid, draft.note_folder_uuids.includes(folder.uuid),
+            checked => editSet('note_folder_uuids', folder.uuid, checked)));
+        });
+        folders.append(list);
+      }
+      if (view.folders_truncated) folders.append(node('p', t.limited, 'mcp-muted'));
+      scoped.append(folders);
+    }
+    if (status.note_folder_uuids.some(uuid => !view.folders.some(folder => folder.uuid === uuid))) {
+      scoped.append(node('p', t.missing, 'mcp-muted'));
+    }
+
+    const scopeActions = node('div', null, 'mcp-actions');
+    scopeActions.append(button(status.enabled ? t.save : t.enable, status.enabled ? 'save-scope' : 'enable',
+      () => perform('agent_set_settings', { settings: { ...pending, enabled: true } }),
+      { disabled: busy || !hasReadScope || (status.enabled && !changed), kind: 'primary' }));
+    if (status.enabled) {
+      scopeActions.append(button(t.disable, 'disable', () => confirm(t.disable, t.confirmDisable, () =>
+        perform('agent_set_settings', { settings: {
+          enabled: false, modules: status.modules, note_folder_uuids: status.note_folder_uuids,
+        } }, true)), { disabled: busy, kind: 'danger' }));
+    }
+    scopeActions.append(button(t.refresh, 'refresh', () => perform(undefined, undefined, true), { disabled: busy }));
+    scoped.append(scopeActions);
+
+    const credential = node('section');
+    credential.append(node('h2', t.credential), node('p', status.enabled ? t.oneTime : t.needEnable, 'mcp-muted'));
+    const keyActions = node('div', null, 'mcp-actions');
+    if (status.enabled) {
+      const issue = () => perform('agent_rotate_credential', undefined, true);
+      keyActions.append(button(status.has_credential ? t.rotate : t.issue, 'issue',
+        () => status.has_credential ? confirm(t.rotate, t.confirmRotate, issue) : issue(),
+        { disabled: busy || changed, kind: 'primary' }));
+      if (status.has_credential) keyActions.append(button(t.revoke, 'revoke', () =>
+        confirm(t.revoke, t.confirmRevoke, () => perform('agent_revoke_credential', undefined, true)),
+        { disabled: busy, kind: 'danger' }));
+    }
+    credential.append(keyActions);
+    if (token) {
+      credential.append(node('p', t.clipboardWarning, 'mcp-muted'));
+      keyActions.append(button(revealed ? t.hide : t.reveal, revealed ? 'token-hide' : 'token-reveal',
+        () => { revealed = !revealed; render(); }, { disabled: busy }));
+      if (revealed) {
+        const input = testId(node('input'), 'token');
+        input.type = 'text';
+        input.readOnly = true;
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.setAttribute('aria-label', t.credential);
+        input.value = token;
+        keyActions.append(button(t.copyToken, 'copy-token', () => copyInput(input), { disabled: busy }));
+        credential.append(input);
+      }
+    }
+
+    const setup = node('section');
+    setup.append(node('h2', t.setup));
+    if (view.platform === 'windows') setup.append(node('p', t.onlyWindows, 'mcp-muted'));
+    if (view.setup && !changed) {
+      const input = testId(node('textarea'), 'setup');
+      input.readOnly = true;
+      input.spellcheck = false;
+      input.wrap = 'off';
+      input.setAttribute('aria-label', t.setup);
+      input.value = view.setup;
+      setup.append(node('p', t.toml), input, button(t.copySetup, 'copy-setup', copySetup, { disabled: busy, kind: 'primary' }));
+    } else {
+      setup.append(node('p', !status.enabled ? t.needEnable : changed ? t.unsaved
+        : status.endpoint ? t.unavailableSetup : t.noSetup, 'mcp-muted'));
+    }
+    if (status.enabled) {
+      setup.append(node('p', t.privateEnv, 'mcp-muted'));
+      const env = node('p');
+      (view.platform === 'windows' ? t.windowsEnv : t.unixEnv).split('`').forEach((part, i) => {
+        env.append(i % 2 ? node('code', part) : document.createTextNode(part));
+      });
+      setup.append(env);
+    }
+    root.append(scoped, credential, setup);
+    if (scroll != null && root.querySelector('.mcp-folders')) root.querySelector('.mcp-folders').scrollTop = scroll;
+    if (focused?.dataset.testid) {
+      [...root.querySelectorAll('[data-testid]')].find(el =>
+        el.dataset.testid === focused.dataset.testid && el.value === focused.value)?.focus({ preventScroll: true });
+    }
+  }
+
+  function dispose() {
+    closed = true;
+    window.removeEventListener('focus', revalidate);
+    clearToken();
+    root.replaceChildren();
+  }
+
+  if (root.id === 'mcp-settings') {
+    // Revalidate after the user returns from configuring another process.
+    window.addEventListener('focus', revalidate);
+  }
+  async function revalidate() {
+    const before = view;
+    const reviewed = generation;
+    if (closed || busy || !before || settingsKey(before.status) !== settingsKey(draft)) return;
+    try {
+      const fresh = await readView();
+      if (closed || busy || view !== before || generation !== reviewed) return;
+      if (!sameConnection(before, fresh) || fresh.language !== before.language) {
+        clearToken();
+        adopt(fresh);
+        render();
+      }
+    } catch {
+      if (closed || busy || view !== before || generation !== reviewed) return;
+      clearToken();
+      view = null;
+      error = 'failed';
+      render();
+    }
+  }
+
+  perform();
+  return dispose;
+}
+
+const nativeRoot = document.getElementById('mcp-settings');
+if (nativeRoot && window.top === window && !window.opener) {
+  const dispose = renderAgentSettings(nativeRoot, (command, args) => window.__TAURI__.core.invoke(command, args));
+  window.addEventListener('pagehide', dispose, { once: true });
+}

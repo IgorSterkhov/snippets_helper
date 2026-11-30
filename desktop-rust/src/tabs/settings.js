@@ -16,6 +16,7 @@ const BASE_SUB_TABS = [
   { id: 'commits',    label: 'Commits',       icon: '⎇' },
   { id: 'formatter',  label: 'SQL Formatter', icon: '{}' },
   { id: 'ai',         label: 'AI',            icon: '✦' },
+  { id: 'mcp',        label: 'MCP',           icon: '↗' },
   { id: 'sync',       label: 'Sync',          icon: '↻' },
   { id: 'updates',    label: 'Updates',       icon: '⬇' },
 ];
@@ -93,6 +94,7 @@ async function renderSubTab(container) {
       case 'commits':   await renderCommits(container);    break;
       case 'formatter': await renderFormatter(container);  break;
       case 'ai':        await renderAi(container);         break;
+      case 'mcp':       await renderMcpEntry(container);   break;
       case 'sync':      await renderSync(container);       break;
       case 'updates':   await renderUpdates(container);    break;
       case 'users':     await renderUsers(container);      break;
@@ -101,6 +103,33 @@ async function renderSubTab(container) {
     container.innerHTML = '';
     container.appendChild(el('p', { text: 'Error loading settings: ' + err }));
   }
+}
+
+async function renderMcpEntry(container) {
+  const ru = await getSetting('ui_language') === 'ru';
+  if (activeSubTab !== 'mcp' || !container.isConnected) return;
+  const button = el('button', {
+    text: ru ? 'Открыть настройки MCP' : 'Open MCP settings',
+    class: 'btn-secondary',
+  });
+  button.dataset.testid = 'open-mcp-settings';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      await call('open_mcp_settings');
+    } catch {
+      showToast(ru ? 'Не удалось открыть настройки MCP' : 'Could not open MCP settings', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  container.replaceChildren(
+    el('h4', { text: ru ? 'Локальный MCP' : 'Local MCP' }),
+    el('p', { text: ru
+      ? 'Подключите Codex к выбранным данным в режиме чтения. Доступ и ключ управляются в отдельном окне.'
+      : 'Connect Codex to selected data in read-only mode. Manage access and the credential in a separate window.' }),
+    button,
+  );
 }
 
 function visibleSubTabs() {

@@ -172,6 +172,8 @@ async def run_tests():
     await asyncio.sleep(0.8)
 
     async def check(name, fn):
+        if os.environ.get('DEV_TEST_MATCH', '') not in name:
+            return
         try:
             await fn()
             print(f'  PASS  {name}')
@@ -10871,19 +10873,23 @@ async def run_tests():
     async def t71_mcp_settings_lifecycle():
         result = await cdp.eval("""(async () => {
           const invoke = window.__TAURI__.core.invoke;
-          const empty = await invoke('agent_get_settings');
-          const settings = {enabled: true, modules: ['notes'], note_folder_uuids: []};
-          const enabled = await invoke('agent_set_settings', {settings});
+          const read = async () => JSON.parse(await invoke('agent_get_settings'));
+          const {status: empty} = await read();
+          const settings = {enabled: true, modules: ['snippets'], note_folder_uuids: []};
+          await invoke('agent_set_settings', {settings});
+          const {status: enabled} = await read();
           const issued = await invoke('agent_rotate_credential');
-          const after = await invoke('agent_get_settings');
-          const disabled = await invoke('agent_set_settings', {settings: {...settings, enabled: false}});
-          const again = await invoke('agent_set_settings', {settings});
+          const after = await read();
+          await invoke('agent_set_settings', {settings: {...settings, enabled: false}});
+          const {status: disabled} = await read();
+          await invoke('agent_set_settings', {settings});
+          const {status: again} = await read();
           await invoke('agent_set_settings', {settings: {...settings, enabled: false}});
           return {
             initiallyOff: !empty.enabled && !empty.has_credential && empty.endpoint === null,
             awaitsKey: enabled.enabled && enabled.endpoint === null,
-            issued: /^[0-9a-f]{64}$/.test(issued.token) && !!issued.status.endpoint,
-            hidesKey: after.has_credential && !('token' in after) && !JSON.stringify(after).includes(issued.token),
+            issued: typeof issued === 'string' && /^[0-9a-f]{64}$/.test(issued) && !!after.status.endpoint,
+            hidesKey: after.status.has_credential && !('token' in after) && !JSON.stringify(after).includes(issued),
             revoked: !disabled.has_credential && disabled.endpoint === null && !again.has_credential,
           };
         })()""", await_promise=True)
@@ -11017,6 +11023,149 @@ async def run_tests():
         })()""")
         assert result=='ok',result
     await check('T77 Accept only after fresh review and restore as a separate copy',t77_resolution)
+
+    async def t78_mcp_settings_connection():
+        async def click(name):
+            selector = json.dumps(f'[data-testid="mcp-{name}"]')
+            await cdp.eval(f'document.querySelector({selector}).click()')
+
+        async def ready(name):
+            selector = json.dumps(f'[data-testid="mcp-{name}"]')
+            await wait_until(cdp, f'!!document.querySelector({selector}) && !document.querySelector({selector}).disabled', timeout=3)
+
+        await close_modals()
+        folder = await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          await invoke('set_setting', {key:'ui_language', value:'en'});
+          await invoke('agent_set_settings', {settings:{enabled:false, modules:[], note_folder_uuids:[]}});
+          const parent = await invoke('create_note_folder', {name:'<img src=x> Exact 📁', sortOrder:0});
+          const child = await invoke('create_note_folder', {name:'Not shared', sortOrder:0, parentId:parent.id});
+          document.querySelector('.tab-btn[title="Settings"]').click();
+          return {parent:parent.uuid,child:child.uuid};
+        })()""")
+        await wait_until(cdp, '!!document.querySelector(".settings-tab-btn[data-tab-id=mcp]")', timeout=3)
+        await cdp.eval('document.querySelector(".settings-tab-btn[data-tab-id=mcp]").click()')
+        await wait_until(cdp, '!!document.querySelector("[data-testid=open-mcp-settings]")', timeout=3)
+        await cdp.eval('document.querySelector("[data-testid=open-mcp-settings]").click()')
+        await wait_until(cdp, 'document.querySelector("[data-testid=mcp-status]")?.textContent.includes("Disabled")')
+        assert await cdp.eval('document.querySelector("[data-testid=mcp-enable]").disabled')
+        await click('module-notes')
+        parent_selector = json.dumps(f'[data-testid=mcp-folder][value="{folder["parent"]}"]')
+        await cdp.eval(f'document.querySelector({parent_selector}).click()')
+        await ready('enable')
+        assert await cdp.eval(f"""(() => {{
+          const parent = document.querySelector('[data-testid=mcp-folder][value="{folder["parent"]}"]');
+          const child = document.querySelector('[data-testid=mcp-folder][value="{folder["child"]}"]');
+          return parent.closest('label').textContent.includes('<img src=x> Exact 📁')
+            && !parent.closest('label').querySelector('img') && !child.checked;
+        }})()""")
+        await click('enable')
+        await ready('issue')
+        picked = await cdp.eval('window.__TAURI__.core.invoke("agent_get_settings").then(v => JSON.parse(v).status.note_folder_uuids)')
+        assert picked == [folder['parent']], picked
+        await click('issue')
+        await ready('token-reveal')
+        assert await cdp.eval('!document.querySelector("[data-testid=mcp-token]")?.value')
+        await click('token-reveal')
+        assert await cdp.eval("""(() => {
+          const token = document.querySelector('[data-testid=mcp-token]').value;
+          const setup = document.querySelector('[data-testid=mcp-setup]').value;
+          return /^[0-9a-f]{64}$/.test(token) && !setup.includes(token)
+            && setup.includes('env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]')
+            && setup.includes('--endpoint')
+            && !Object.values(localStorage).some(v => v.includes(token)) ? (window.__t78 = token, true) : false;
+        })()""")
+        await cdp.send('Page.bringToFront')
+        await click('copy-setup')
+        await wait_until(cdp, """(async () => {
+          const input = document.querySelector('[data-testid=mcp-setup]');
+          const feedback = document.querySelector('[data-testid=mcp-feedback]')?.textContent;
+          if (feedback?.startsWith('Automatic copy')) {
+            return input === document.activeElement && input.selectionStart === 0 && input.selectionEnd === input.value.length;
+          }
+          return feedback === 'Copied.' && (await navigator.clipboard.readText()) === input.value;
+        })()""")
+        await click('issue')
+        await ready('confirm')
+        assert await cdp.eval('document.querySelector("[data-testid=mcp-token]").value === window.__t78')
+        await click('confirm')
+        await ready('token-reveal')
+        assert await cdp.eval('!document.querySelector("[data-testid=mcp-token]")?.value')
+        await click('token-reveal')
+        assert await cdp.eval('document.querySelector("[data-testid=mcp-token]").value !== window.__t78')
+        await click('revoke')
+        await click('confirm')
+        await ready('issue')
+        assert await cdp.eval('!document.querySelector("[data-testid=mcp-token]")?.value && !document.querySelector("[data-testid=mcp-setup]")?.value')
+        await click('disable')
+        await click('confirm')
+        await wait_until(cdp, 'document.querySelector("[data-testid=mcp-status]")?.textContent.includes("Disabled")')
+        await cdp.eval('delete window.__t78; document.querySelector("[data-mock-mcp-settings]").close()')
+    await check('T78 MCP Settings grants selected folders and copies only tokenless Codex setup', t78_mcp_settings_connection)
+
+    async def t79_mcp_setup_copy_rechecks_view():
+        result = await cdp.eval("""(async () => {
+          const {renderAgentSettings} = await import('./mcp-settings/view.js');
+          const root = document.createElement('dialog');
+          document.body.append(root);
+          root.showModal();
+          const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+          const id = testId => root.querySelector('[data-testid=mcp-' + testId + ']');
+          let resolveCheck, defer = false, failClipboard = false, calls = 0;
+          const folder = {uuid:'b7dc58ca-05b5-4207-8d25-039111e5f188',name:'Approved',parent_name:null};
+          const view = {
+            status: {enabled:true,has_credential:true,endpoint:'/mock/app.sock',endpoint_error:null,modules:['notes'],note_folder_uuids:[folder.uuid]},
+            setup:'test configuration', folders:[folder], folders_truncated:false, platform:'linux', language:'en',
+          };
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {writeText: async () => {calls++; if (failClipboard) throw Error('Clipboard unavailable');}},
+          });
+          const dispose = renderAgentSettings(root, async () => {
+            if (defer) return new Promise(resolve => {resolveCheck = raw => resolve(JSON.stringify(raw));});
+            return JSON.stringify(view);
+          });
+          try {
+            await tick();
+            id('folder').click();
+            if (root.textContent.includes('Some saved folders are no longer selectable')) return 'ordinary uncheck was treated as a missing folder';
+            id('folder').click();
+            defer = true;
+            id('copy-setup').click();
+            id('module-snippets').click();
+            id('module-snippets').click();
+            resolveCheck(structuredClone(view));
+            await tick();
+            if (calls) return 'copied despite an intervening permission edit';
+            id('copy-setup').click();
+            resolveCheck({...structuredClone(view), folders:[]});
+            await tick();
+            if (calls || id('setup') || id('folder') || !id('error').textContent.includes('changed')) return 'copied with missing selected folder';
+            defer = false;
+            id('refresh').click();
+            await tick();
+            defer = true;
+            id('copy-setup').click();
+            resolveCheck({...structuredClone(view), setup:null});
+            await tick();
+            if (calls || id('setup') || !id('error').textContent.includes('changed')) return 'copied with missing helper';
+            defer = false;
+            id('refresh').click();
+            await tick();
+            failClipboard = true;
+            id('copy-setup').click();
+            await tick();
+            const input = id('setup');
+            return calls === 1 && document.activeElement === input && input.selectionStart === 0
+              && input.selectionEnd === input.value.length ? 'ok' : 'manual copy fallback missing';
+          } finally {
+            dispose();
+            root.remove();
+            delete navigator.clipboard;
+          }
+        })()""")
+        assert result == 'ok', result
+    await check('T79 MCP setup revalidates the view and offers manual copy fallback', t79_mcp_setup_copy_rechecks_view)
 
     # Summary
     print()

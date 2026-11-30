@@ -1,22 +1,49 @@
-//! Trusted dedicated-window settings commands. Never exposed over MCP.
+//! Trusted dedicated-window commands. Never exposed over MCP.
 use crate::agent::{
-    runtime::{IssuedCredential, Runtime, SettingsInput, SettingsStatus},
+    runtime::{Runtime, SelectableFolder, SettingsInput, SettingsStatus},
     AgentError,
 };
-use tauri::{State, WebviewWindow};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-const SETTINGS_DOCUMENT: &str = "mcp-settings.html";
+pub(crate) const LABEL: &str = "mcp_settings";
+const URI: &str = "khmcp://localhost/mcp-settings.html";
+pub(crate) const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; child-src 'none'; worker-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
 
-/// The privileged shell shares no replaceable UI assets with the main window.
-pub(crate) fn requires_bundled_asset(path: &str) -> bool {
-    path == SETTINGS_DOCUMENT || path.starts_with("mcp-settings/")
+pub(crate) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    match path {
+        "/mcp-settings.html" => Some((
+            "text/html; charset=utf-8",
+            include_bytes!("../../../src/mcp-settings.html"),
+        )),
+        "/mcp-settings/view.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../../src/mcp-settings/view.js"),
+        )),
+        "/mcp-settings/view.css" => Some((
+            "text/css; charset=utf-8",
+            include_bytes!("../../../src/mcp-settings/view.css"),
+        )),
+        _ => None,
+    }
+}
+
+/// Refuse these pages on the replaceable OTA origin, even from the package.
+pub(crate) fn reserved_asset(path: &str) -> bool {
+    path == "mcp-settings.html" || path.starts_with("mcp-settings/")
+}
+
+fn trusted_document(url: &tauri::Url) -> bool {
+    #[cfg(windows)]
+    const DOCUMENT: &str = "http://khmcp.localhost/mcp-settings.html";
+    #[cfg(not(windows))]
+    const DOCUMENT: &str = URI;
+    url.as_str() == DOCUMENT
 }
 
 fn require_mcp_settings(window: &WebviewWindow) -> Result<(), AgentError> {
-    if window
-        .url()
-        .is_ok_and(|url| trusted_settings_window(window.label(), &url))
-    {
+    if window.label() == LABEL && window.url().is_ok_and(|url| trusted_document(&url)) {
         return Ok(());
     }
     Err(AgentError::new(
@@ -25,28 +52,92 @@ fn require_mcp_settings(window: &WebviewWindow) -> Result<(), AgentError> {
     ))
 }
 
-fn trusted_settings_window(label: &str, url: &tauri::Url) -> bool {
-    // The existing main window can host remote frames. Its top-level URL is
-    // not evidence of the invoking frame, so never authorize that window.
-    #[cfg(windows)]
-    let origin = ("http", Some("khapp.localhost"));
-    #[cfg(not(windows))]
-    let origin = ("khapp", Some("localhost"));
-    label == "mcp_settings"
-        && (url.scheme(), url.host_str()) == origin
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path().strip_prefix('/') == Some(SETTINGS_DOCUMENT)
+#[tauri::command]
+pub async fn open_mcp_settings(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Open MCP from the main Settings window".into());
+    }
+    if let Some(window) = app.get_webview_window(LABEL) {
+        window.show().map_err(|e| e.to_string())?;
+        window.unminimize().map_err(|e| e.to_string())?;
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    let url = URI.parse().map_err(|_| "Invalid MCP settings document")?;
+    WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::CustomProtocol(url))
+        .title("Local MCP · Keyboard Helper")
+        .inner_size(760.0, 600.0)
+        .min_inner_size(430.0, 380.0)
+        .incognito(true)
+        .always_on_top(window.is_always_on_top().unwrap_or(false))
+        .devtools(false)
+        .on_navigation(|url| trusted_document(url) || url.as_str() == URI)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn restrict<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if invoke.message.webview_ref().label() == LABEL
+            && !matches!(
+                invoke.message.command(),
+                "agent_get_settings"
+                    | "agent_set_settings"
+                    | "agent_rotate_credential"
+                    | "agent_revoke_credential"
+            )
+        {
+            invoke.resolver.reject("Unavailable in the MCP settings window");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConnectionView {
+    status: SettingsStatus,
+    folders: Vec<SelectableFolder>,
+    folders_truncated: bool,
+    language: &'static str,
+    platform: &'static str,
+    setup: Option<String>,
+}
+
+impl ConnectionView {
+    fn into_wire(self) -> Result<String, AgentError> {
+        // Tauri 2.10's postMessage fallback routes large object/array
+        // responses via a shared channel-data queue. Use a scalar response
+        // for the private folder catalog and never send a token on a channel.
+        Ok(serde_json::to_string(&self)?)
+    }
 }
 
 #[tauri::command]
 pub async fn agent_get_settings(
     window: WebviewWindow,
     state: State<'_, Runtime>,
-) -> Result<SettingsStatus, AgentError> {
+) -> Result<String, AgentError> {
     require_mcp_settings(&window)?;
-    state.status().await
+    let computer = hostname::get().unwrap_or_default();
+    let view = state.view(&computer.to_string_lossy()).await?;
+    let setup = view
+        .status
+        .endpoint
+        .as_deref()
+        .and_then(|endpoint| setup_for(&std::env::current_exe().ok()?, endpoint));
+    ConnectionView {
+        status: view.status,
+        folders: view.folders,
+        folders_truncated: view.folders_truncated,
+        language: view.language,
+        platform: std::env::consts::OS,
+        setup,
+    }
+    .into_wire()
 }
 
 #[tauri::command]
@@ -54,51 +145,177 @@ pub async fn agent_set_settings(
     window: WebviewWindow,
     state: State<'_, Runtime>,
     settings: SettingsInput,
-) -> Result<SettingsStatus, AgentError> {
+) -> Result<(), AgentError> {
     require_mcp_settings(&window)?;
-    state.configure(settings).await
+    if settings.enabled
+        && !settings
+            .modules
+            .iter()
+            .any(|m| m != "notes" || !settings.note_folder_uuids.is_empty())
+    {
+        return Err(AgentError::new("invalid", "Select at least one read scope"));
+    }
+    state.configure(settings).await.map(|_| ())
 }
 
 #[tauri::command]
 pub async fn agent_rotate_credential(
     window: WebviewWindow,
     state: State<'_, Runtime>,
-) -> Result<IssuedCredential, AgentError> {
+) -> Result<String, AgentError> {
     require_mcp_settings(&window)?;
-    state.rotate().await
+    Ok(state.rotate().await?.token)
+}
+
+#[tauri::command]
+pub async fn agent_revoke_credential(
+    window: WebviewWindow,
+    state: State<'_, Runtime>,
+) -> Result<(), AgentError> {
+    require_mcp_settings(&window)?;
+    state.revoke().await.map(|_| ())
+}
+
+#[cfg(windows)]
+const BRIDGE: &str = "keyboard-helper-mcp.exe";
+#[cfg(not(windows))]
+const BRIDGE: &str = "keyboard-helper-mcp";
+
+// Only the packaged sibling of the running app is eligible, never a PATH
+// lookup or a renderer-supplied command. Keep the original spelling (normally
+// ordinary Win32 rather than a verbatim path) after checking its identity.
+fn verified_bridge(app: &Path) -> Option<PathBuf> {
+    let parent = app.parent()?;
+    if !app.is_absolute() {
+        return None;
+    }
+    let candidate = parent.join(BRIDGE);
+    let metadata = candidate.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let installed = app.canonicalize().ok()?;
+    let bridge = candidate.canonicalize().ok()?;
+    if bridge.parent()? != installed.parent()? || bridge.file_name()? != BRIDGE {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn setup_for(app: &Path, endpoint: &str) -> Option<String> {
+    let command = verified_bridge(app)?;
+    Some(format!(
+        "[mcp_servers.keyboard_helper]\ncommand = {}\nargs = [\"--endpoint\", {}]\nenv_vars = [\"KEYBOARD_HELPER_MCP_TOKEN\"]\n",
+        toml_string(command.to_str()?)?,
+        toml_string(endpoint)?,
+    ))
+}
+
+fn toml_string(value: &str) -> Option<String> {
+    // JSON quoted strings use TOML-compatible escapes, except JSON does not
+    // require escaping DEL, which TOML disallows literally.
+    Some(serde_json::to_string(value).ok()?.replace('\u{7f}', "\\u007F"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn mcp_runtime_settings_origin_is_only_the_dedicated_local_webview() {
+    fn settings_document_excludes_ota_frames_fragments_and_queries() {
         #[cfg(windows)]
-        let origin = "http://khapp.localhost";
+        let origin = "http://khmcp.localhost";
         #[cfg(not(windows))]
-        let origin = "khapp://localhost";
+        let origin = "khmcp://localhost";
+        assert!(trusted_document(
+            &format!("{origin}/mcp-settings.html").parse().unwrap()
+        ));
         for url in [
-            format!("{origin}/mcp-settings.html"),
             format!("{origin}/mcp-settings.html#settings"),
+            format!("{origin}/mcp-settings.html?arg=1"),
+            "http://khapp.localhost/mcp-settings.html".into(),
+            "khapp://localhost/mcp-settings.html".into(),
+            "https://khmcp.localhost/mcp-settings.html".into(),
+            "http://khmcp.localhost:9999/mcp-settings.html".into(),
+            "http://evil@khmcp.localhost/mcp-settings.html".into(),
         ] {
-            let url = tauri::Url::parse(&url).unwrap();
-            assert!(trusted_settings_window("mcp_settings", &url), "{url}");
-            assert!(!trusted_settings_window("main", &url));
+            assert!(!trusted_document(&url.parse().unwrap()), "{url}");
         }
-        for url in [
-            "https://ister-app.ru/mcp-settings.html",
-            "https://khapp.localhost.example/mcp-settings.html",
-            "https://khapp.localhost/mcp-settings.html",
-            "http://khapp.localhost:9999/mcp-settings.html",
-            "khapp://localhost/index.html",
-        ] {
-            assert!(
-                !trusted_settings_window("mcp_settings", &tauri::Url::parse(url).unwrap()),
-                "{url}"
-            );
+        assert!(reserved_asset("mcp-settings.html"));
+        assert!(reserved_asset("mcp-settings/view.js"));
+        assert!(!reserved_asset("index.html"));
+        assert!(asset("/mcp-settings.html").is_some());
+        assert!(asset("/index.html").is_none());
+    }
+
+    #[test]
+    fn config_is_unavailable_until_absolute_packaged_sibling_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("application");
+        let bridge = dir.path().join(BRIDGE);
+        std::fs::write(&app, b"test app").unwrap();
+        assert!(setup_for(&app, "local").is_none());
+        std::fs::write(&bridge, b"test bridge").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(setup_for(&app, "local").is_none());
+            std::fs::set_permissions(bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        assert!(requires_bundled_asset("mcp-settings.html"));
-        assert!(requires_bundled_asset("mcp-settings/index.js"));
-        assert!(!requires_bundled_asset("index.html"));
+        let config = setup_for(&app, "socket \"quotes\"\\slash\n🦀\u{7f}").unwrap();
+        assert!(config.starts_with("[mcp_servers.keyboard_helper]\ncommand = "));
+        assert!(config.contains(r#"args = ["--endpoint", "socket \"quotes\"\\slash\n🦀\u007F"]"#));
+        assert!(config.contains(r#"env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]"#));
+        assert!(setup_for(Path::new("application"), "local").is_none());
+    }
+
+    #[test]
+    fn native_settings_and_credential_wire_responses_are_not_channel_objects() {
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        fn scalar(value: String) -> String {
+            let InvokeResponseBody::Json(encoded) = value.body().unwrap() else {
+                panic!("expected a JSON string response");
+            };
+            assert!(encoded.starts_with('"'));
+            serde_json::from_str(&encoded).unwrap()
+        }
+        let wire = ConnectionView {
+            status: SettingsStatus {
+                enabled: false,
+                modules: vec![],
+                note_folder_uuids: vec![],
+                has_credential: false,
+                endpoint: None,
+                endpoint_error: None,
+            },
+            folders: vec![],
+            folders_truncated: false,
+            language: "ru",
+            platform: "linux",
+            setup: None,
+        }
+        .into_wire()
+        .unwrap();
+        let view: serde_json::Value = serde_json::from_str(&scalar(wire)).unwrap();
+        assert_eq!(view["language"], "ru");
+        assert_eq!(view["status"]["has_credential"], false);
+        assert!(view.get("token").is_none());
+        let fake = "0".repeat(64);
+        assert!(scalar(fake.clone()) == fake);
     }
 }

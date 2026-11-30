@@ -3149,11 +3149,35 @@
     return contentSnapshot(kind,id,uuidValue);
   };
   const mockMcpAccessKey = 'agent_mcp_access_mock';
+  const mcpUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   function mockMcpStatus() {
     const saved = storeGet(mockMcpAccessKey, {enabled: false, modules: [], note_folder_uuids: [], has_credential: false});
-    return {...saved, endpoint: saved.enabled && saved.has_credential ? 'mock://local-mcp' : null, endpoint_error: null};
+    return {...saved, endpoint: saved.enabled && saved.has_credential ? '/mock/local-mcp.sock' : null, endpoint_error: null};
   }
-  handlers.agent_get_settings = async () => mockMcpStatus();
+  function mockMcpCatalog(status) {
+    const all = storeGet('note_folders', []);
+    const counts = new Map();
+    const rows = new Map();
+    for (const row of all) {
+      counts.set(row.uuid, (counts.get(row.uuid) || 0) + 1);
+      if (row.sync_status !== 'deleted') rows.set(row.id, row);
+    }
+    const saved = uuid => Number(status.note_folder_uuids.includes(uuid));
+    const name = text => text == null ? null : [...text].slice(0, 200).join('');
+    const live = [...rows.values()].filter(row => counts.get(row.uuid) === 1 && mcpUuid.test(row.uuid))
+      .sort((a, b) => saved(b.uuid) - saved(a.uuid) || a.sort_order - b.sort_order ||
+        a.name.localeCompare(b.name) || a.uuid.localeCompare(b.uuid));
+    return {
+      folders: live.slice(0, 512).map(row => ({uuid:row.uuid, name:name(row.name), parent_name:name(rows.get(row.parent_id)?.name)})),
+      folders_truncated: live.length > 512,
+    };
+  }
+  handlers.agent_get_settings = async () => {
+    const status = mockMcpStatus();
+    const setup = status.endpoint ? '[mcp_servers.keyboard_helper]\ncommand = "/mock/keyboard-helper-mcp"\n' +
+      `args = ["--endpoint", "${status.endpoint}"]\nenv_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]\n` : null;
+    return JSON.stringify({status, ...mockMcpCatalog(status), setup, language: storeGet('settings', {}).ui_language || 'en', platform:'linux'});
+  };
   handlers.agent_set_settings = async ({settings}) => {
     const keys = ['enabled', 'modules', 'note_folder_uuids'];
     const modules = settings?.modules;
@@ -3162,18 +3186,56 @@
         !Array.isArray(modules) || modules.length > 3 || new Set(modules).size !== modules.length ||
         modules.some(module => !['notes', 'snippets', 'tasks'].includes(module)) ||
         !Array.isArray(folders) || folders.length > 512 || new Set(folders).size !== folders.length ||
-        folders.some(folder => typeof folder !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(folder))) {
+        folders.some(folder => typeof folder !== 'string' || !mcpUuid.test(folder))) {
       throw contentError('invalid', 'Invalid MCP module or folder permissions');
     }
+    if (settings.enabled) {
+      const choices = mockMcpCatalog(mockMcpStatus()).folders;
+      if (!modules.some(module => module !== 'notes' || folders.length)) {
+        throw contentError('invalid', 'Select at least one read scope');
+      }
+      if (folders.length && (!modules.includes('notes') || folders.some(uuid => !choices.some(f => f.uuid === uuid)))) {
+        throw contentError('folder_selection_changed', 'Selectable folders changed');
+      }
+    }
     storeSet(mockMcpAccessKey, {...settings, has_credential: settings.enabled && mockMcpStatus().has_credential});
-    return mockMcpStatus();
+    return null;
   };
   handlers.agent_rotate_credential = async () => {
     const {endpoint, endpoint_error, ...saved} = mockMcpStatus();
     if (!saved.enabled) throw contentError('unauthorized', 'MCP access is disabled');
     const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
     storeSet(mockMcpAccessKey, {...saved, has_credential: true});
-    return {token, status: mockMcpStatus()};
+    return token;
+  };
+  handlers.agent_revoke_credential = async () => {
+    const {endpoint, endpoint_error, ...saved} = mockMcpStatus();
+    storeSet(mockMcpAccessKey, {...saved, has_credential: false});
+    return null;
+  };
+  handlers.open_mcp_settings = async () => {
+    const existing = document.querySelector('[data-mock-mcp-settings]');
+    if (existing?.open) return;
+    const view = await import('./mcp-settings/view.js');
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = './mcp-settings/view.css';
+    const shell = document.createElement('dialog');
+    shell.dataset.mockMcpSettings = '';
+    shell.className = 'mcp-window';
+    shell.style.cssText = 'width:min(760px, 96vw); max-height:95vh; margin:auto; padding:12px; border:1px solid var(--border)';
+    const root = document.createElement('section');
+    const close = document.createElement('button');
+    close.className = 'btn-secondary';
+    close.textContent = '×';
+    close.setAttribute('aria-label', 'Close');
+    close.addEventListener('click', () => shell.close());
+    shell.append(close, root);
+    document.head.append(style);
+    document.body.append(shell);
+    const dispose = view.renderAgentSettings(root, (command, args) => window.__TAURI__.core.invoke(command, args));
+    shell.addEventListener('close', () => { dispose(); shell.remove(); style.remove(); }, { once: true });
+    shell.showModal();
   };
   handlers.delete_task_checkbox = async ({id}) => {
     const items=storeGet('task_checkboxes',[]), removed=new Set([Number(id)]);
