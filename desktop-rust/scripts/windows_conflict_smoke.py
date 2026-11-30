@@ -273,4 +273,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # Public check annotation: only source line numbers, never exception
+        # text, process arguments, test note bodies or session credentials.
+        import traceback
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            frames = [str(frame.lineno) for frame in traceback.extract_tb(exc.__traceback__)
+                      if Path(frame.filename).resolve() == Path(__file__).resolve()]
+            print("::error::Windows GUI smoke failed at fixture lines " + " -> ".join(frames), flush=True)
+        raise

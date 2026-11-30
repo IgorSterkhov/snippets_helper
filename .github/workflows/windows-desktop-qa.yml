@@ -26,6 +26,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build unpackaged QA executable (no signing, installer or upload)
+        id: build
         working-directory: desktop-rust/src-tauri
         shell: pwsh
         run: |
@@ -43,13 +44,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($case in @('mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop','mcp_first_note_read_through_desktop_runtime')) {
-            $lines = cargo test --locked --lib "agent::ipc_tests::$case" -- --exact
+          foreach ($case in @('agent::private_fs::canonical_drive_path_checks_the_root_and_children','agent::ipc_tests::mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop','agent::ipc_tests::mcp_first_note_read_through_desktop_runtime')) {
+            $lines = cargo test --locked --lib "$case" -- --exact
             $result = $LASTEXITCODE
             $lines | Write-Output
-            if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) { throw "Required Windows test did not pass: $case" }
+            if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
+              Write-Output "::error::Required Windows test did not pass: $case"
+              exit 1
+            }
           }
       - name: Compare, reject stale text, accept, restart and restore in WebView2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check playwright==1.56.0

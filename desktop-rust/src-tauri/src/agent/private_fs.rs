@@ -11,6 +11,22 @@ fn unsafe_path() -> io::Error {
     )
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn canonical_drive_path_checks_the_root_and_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nested = tmp.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let canonical = nested.canonicalize().unwrap();
+    assert!(matches!(canonical.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))));
+    let root = canonical.ancestors().last().unwrap();
+    no_links(root).expect("valid canonical drive root");
+    no_links(&canonical).expect("existing canonical directory");
+    assert_eq!(no_links(&canonical.join("missing")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(no_links(Path::new("C:relative")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
 pub fn no_links(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || path
