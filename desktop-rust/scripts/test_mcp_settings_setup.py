@@ -27,8 +27,9 @@ class GeneratedSetupTests(unittest.TestCase):
         import windows_mcp_settings_smoke as smoke
 
         with tempfile.TemporaryDirectory() as directory:
-            helper = Path(directory) / "test helper.exe"
-            other = Path(directory) / "other.exe"
+            directory = Path(directory).resolve(strict=True)
+            helper = directory / "test helper.exe"
+            other = directory / "other.exe"
             helper.touch()
             other.touch()
             endpoint = r"\\.\pipe\keyboard-helper-mcp-36f18bb1-2a79-4000-b1f3-a9d7e6865859"

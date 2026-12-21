@@ -893,10 +893,11 @@ mod tests {
                 GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
                 PROTECTED_DACL_SECURITY_INFORMATION,
             },
-            Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC},
+            Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC},
         };
         let file = fs::OpenOptions::new()
-            .access_mode(WRITE_DAC)
+            // SetSecurityInfo also needs READ_CONTROL on the fixture handle.
+            .access_mode(READ_CONTROL | WRITE_DAC)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .unwrap();
