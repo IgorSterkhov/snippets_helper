@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import runpy
+import subprocess
 import threading
 import unittest
 from unittest.mock import patch
@@ -658,6 +659,524 @@ class TrayReadinessTest(unittest.TestCase):
                 self.assertGreater(fixture.now, 15.0)
                 self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
                 self.assertEqual(fixture.cancels, [])
+
+
+class OverflowFixture(TrayFixture):
+    """Explorer opens a hidden-icon list, but only the app can create its menu."""
+
+    env = {
+        "KH_QA_TRAY_OVERFLOW": "1", "GITHUB_REPOSITORY": "IgorSterkhov/snippets_helper",
+        "GITHUB_JOB": "disposable-profile", "RUNNER_OS": "Windows", "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+    notice = "::notice::QA tray overflow visible and owned icon ready\n"
+
+    def __init__(self):
+        super().__init__()
+        self.flyout = 705
+        self.flyout_visible = False
+        self.icon_ready = False
+        self.clicks, self.events = [], []
+        self.rect = lambda: 0 if self.icon_ready else 1
+        self.on_post = lambda: self.icon_ready
+        self.shell_window = lambda: 701
+        self.parents = {701: None, 702: None, 703: 702, 704: 703, 705: None}
+        self.classes = {701: "Progman", 702: "Shell_TrayWnd", 703: "TrayNotifyWnd",
+                        704: "Button", 705: "NotifyIconOverflowWindow"}
+        self.explorer_windows = {hwnd: (711, 710) for hwnd in self.parents}
+        self.windows_directory = Path(Path.cwd().anchor) / "Windows"
+        self.system_directory = self.windows_directory / "System32"
+        self.controller.enum = self.enum
+        self.controller.find_child = self.find_child
+        self.controller.visible = lambda hwnd: self.flyout_visible if hwnd == self.flyout else hwnd in self.parents
+        self.controller.enabled = lambda hwnd: hwnd in self.parents
+        self.controller.open_process = lambda rights, inherit, pid: 720 if (rights, inherit, pid) == (0x101000, False, 710) else None
+        self.controller.wait_handle = lambda handle, timeout: 0x102 if (handle, timeout) == (720, 0) else 0
+        self.controller.close_handle = lambda handle: handle == 720
+        self.controller.windows_directory = lambda buf, size: self.write_path(buf, self.windows_directory)
+        self.controller.system_directory = lambda buf, size: self.write_path(buf, self.system_directory)
+        self.controller.image = self.explorer_image
+        self.controller.chevron_identity = self.chevron_identity
+        self.controller.send_timeout = self.send_timeout
+        self.controller._overflow_attempts = set()
+
+    @staticmethod
+    def write_path(buf, path):
+        buf.value = str(path)
+        return len(buf.value)
+
+    def explorer_image(self, handle, flags, buf, size):
+        if (handle, flags) != (720, 0):
+            return False
+        size._obj.value = self.write_path(buf, self.windows_directory / "explorer.exe")
+        return True
+
+    def enum(self, callback, context):
+        return super().enum(callback, context) and all(
+            callback(hwnd, context) for hwnd, parent in self.parents.items() if parent is None
+        )
+
+    def find_child(self, parent, after, window_class, title):
+        matches = [hwnd for hwnd, direct_parent in self.parents.items()
+                   if direct_parent == parent and self.classes[hwnd] == window_class]
+        return next(iter(matches[matches.index(after) + 1:] if after else matches), None)
+
+    def pid(self, hwnd, process):
+        if hwnd in self.explorer_windows:
+            thread, process._obj.value = self.explorer_windows[hwnd]
+            return thread
+        return super().pid(hwnd, process)
+
+    def class_name(self, hwnd, output, size):
+        if hwnd in self.classes:
+            output.value = self.classes[hwnd]
+            return len(output.value)
+        return super().class_name(hwnd, output, size)
+
+    def chevron_identity(self, hwnd, pid, deadline):
+        self.events.append(("semantic proof", hwnd, pid))
+        return (hwnd, pid) == (704, 710) and self.now < deadline
+
+    def send_timeout(self, hwnd, message, wparam, lparam, flags, timeout, output):
+        if message != 0x00F5:
+            return self.cancel(hwnd, message, wparam, lparam, flags, timeout, output)
+        self.clicks.append((hwnd, message, wparam, lparam, flags, timeout))
+        self.events.append(("click", hwnd))
+        if (hwnd, wparam, lparam) != (704, 0, 0):
+            return False
+        self.flyout_visible = self.icon_ready = True
+        return True
+
+    def post(self, hwnd, message, wparam, lparam):
+        self.events.append(("post", message, wparam))
+        return super().post(hwnd, message, wparam, lparam)
+
+    def menu(self, *args):
+        available = super().menu(*args)
+        if available:
+            self.events.append(("observed menu", args[0]))
+        return available
+
+    def during_callback_owner_lookup(self, effect):
+        find = self.controller.find
+        rect = self.rect
+        ready_sample = False
+        ready_lookups = 0
+
+        def sample():
+            nonlocal ready_sample
+            hr = rect()
+            ready_sample |= bool(self.clicks) and hr == 0
+            return hr
+
+        def find_with_race(getter, name, **options):
+            nonlocal ready_lookups
+            if ready_sample and name == "tray_icon_app":
+                ready_lookups += 1
+                if ready_lookups == 2:
+                    effect()
+            return find(getter, name, **options)
+
+        self.rect = sample
+        self.controller.find = find_with_race
+
+
+class TrayOverflowTest(unittest.TestCase):
+    def run_tray(self, fixture, action, out, *, env=None, roots=None):
+        with (patch.dict(os.environ, OverflowFixture.env if env is None else env, clear=True),
+              patch.object(tray, "windows_roots", roots or (lambda: (None, None, None))),
+              patch.object(tray, "time", fixture), patch.object(threading, "Thread", InlineProbeThread),
+              redirect_stdout(out)):
+            fixture.controller.tray(action)
+
+    def test_reveal_before_only_callback(self):
+        for action, command in (("Открыть", 37001), ("Выход", 47001)):
+            with self.subTest(action=action):
+                fixture = OverflowFixture()
+                out = StringIO()
+                try:
+                    self.run_tray(fixture, action, out)
+                except RuntimeError as err:
+                    self.fail(f"the sole callback did not reach a visible owned icon: {err}")
+                self.assertEqual([click[:4] for click in fixture.clicks], [(704, 0x00F5, 0, 0)])
+                self.assertEqual([post[1:] for post in fixture.posts],
+                                 [(601, 6002, 0, 0x0204), (601, 0x0111, command, 0)])
+                self.assertEqual(fixture.cancels, [(601, 0x001F, 0, 0)])
+                self.assertLess(fixture.events.index(("click", 704)), fixture.events.index(("post", 6002, 0)))
+                observed = fixture.events.index(("observed menu", 602))
+                self.assertLess(fixture.events.index(("post", 6002, 0)), observed)
+                self.assertLess(observed, fixture.events.index(("post", 0x0111, command)))
+                self.assertEqual(out.getvalue(), fixture.notice)
+
+    def test_exact_hosted_job_and_fresh_s_false_are_required_for_explorer_lookup(self):
+        cases = [(name, {**OverflowFixture.env, name: "wrong"}, None, True, 1)
+                 for name in OverflowFixture.env]
+        cases.extend((name, OverflowFixture.env, roots, cursor, hr)
+                     for name, roots, cursor, hr in (
+                         ("non-Windows", windows.windows_roots, True, 1),
+                         ("wrong disposable roots", lambda: None, True, 1),
+                         ("ready", None, True, 0), ("native failure", None, True, tray.E_FAIL),
+                         ("unknown", None, True, None), ("no cursor", None, False, 1)))
+        for name, env, roots, cursor, hr in cases:
+            with self.subTest(case=name):
+                fixture = OverflowFixture()
+                fixture.rect = lambda: hr
+                fixture.cursor = lambda: cursor
+                fixture.on_post = lambda: True  # Preserve the old advisory fallback.
+                out = StringIO()
+                with patch.object(windows.sys, "platform", "linux" if name == "non-Windows" else "win32"):
+                    self.run_tray(fixture, "Открыть", out, env=env, roots=roots)
+                self.assertEqual(fixture.shell_window_probes, [])
+                self.assertEqual(fixture.clicks, [])
+                self.assertEqual([post[1:] for post in fixture.posts],
+                                 [(601, 6002, 0, 0x0204), (601, 0x0111, 37001, 0)])
+                self.assertEqual(out.getvalue(), "")
+
+    def test_late_unknown_sample_cannot_borrow_earlier_s_false(self):
+        fixture = OverflowFixture()
+        fixture.on_post = lambda: True
+        fixture.rect = lambda: 1 if fixture.now == 0 else None
+        out = StringIO()
+        self.run_tray(fixture, "Открыть", out)
+        self.assertEqual(fixture.shell_window_probes, [])
+        self.assertEqual(fixture.clicks, [])
+        self.assertEqual([post[2] for post in fixture.posts], [6002, 0x0111])
+        self.assertEqual(out.getvalue(), "")
+
+    def assert_refused(self, fixture, reason, *, clicks=0, callbacks=0, cancels=(), notice="", action="Открыть"):
+        out = StringIO()
+        with self.assertRaisesRegex(RuntimeError, reason):
+            self.run_tray(fixture, action, out)
+        self.assertEqual(len(fixture.clicks), clicks)
+        self.assertEqual([post[2] for post in fixture.posts], [6002] * callbacks)
+        self.assertEqual(fixture.cancels, list(cancels))
+        self.assertEqual(out.getvalue(), notice)
+        self.assertLessEqual(fixture.now, 15.0)
+
+    def test_only_unique_live_explorer_button_and_closed_flyout_are_eligible(self):
+        for case, reason in (
+            ("other executable", "Explorer image"), ("exited shell", "Explorer process"),
+            ("different desktop", "Explorer desktop"), ("duplicate bar", "taskbar"),
+            ("wrong parent", "chevron"), ("duplicate button", "chevron"),
+            ("disabled button", "not available"), ("foreign button", "child ownership"),
+            ("foreign flyout", "list ownership"), ("already open", "list initially closed"),
+            ("wrong UIA identity", "chevron UI Automation"), ("UIA timeout", "UI Automation query"),
+        ):
+            with self.subTest(case=case):
+                fixture = OverflowFixture()
+                ctl = fixture.controller
+                if case == "other executable":
+                    ctl.image = lambda handle, flags, buf, size: fixture.write_path(buf, fixture.windows_directory / "not-explorer.exe")
+                elif case == "exited shell":
+                    ctl.wait_handle = lambda *_: 0
+                elif case == "different desktop":
+                    del fixture.parents[701]
+                elif case == "duplicate bar":
+                    fixture.parents[706], fixture.classes[706] = None, "Shell_TrayWnd"
+                elif case == "wrong parent":
+                    fixture.parents[704] = 702
+                elif case == "duplicate button":
+                    fixture.parents[706], fixture.classes[706] = 703, "Button"
+                elif case == "disabled button":
+                    ctl.enabled = lambda hwnd: hwnd != 704
+                elif case == "foreign button":
+                    fixture.explorer_windows[704] = (711, 715)
+                elif case == "foreign flyout":
+                    fixture.explorer_windows[705] = (711, 715)
+                elif case == "already open":
+                    fixture.flyout_visible = True
+                elif case == "wrong UIA identity":
+                    ctl.chevron_identity = lambda *_: False
+                else:
+                    ctl.chevron_identity = lambda *_: None
+                self.assert_refused(fixture, reason)
+
+    def test_resample_after_uia_avoids_click_on_changed_prerequisites(self):
+        for case in ("visible icon", "unknown", "changed cursor", "changed button", "opened flyout",
+                     "changed app owner", "changed app thread", "app popup", "expired budget"):
+            with self.subTest(case=case):
+                fixture = OverflowFixture()
+
+                def verify(*args):
+                    if case == "visible icon":
+                        fixture.icon_ready = True
+                    elif case == "unknown":
+                        fixture.rect = lambda: None
+                    elif case == "changed cursor":
+                        fixture.cursor = lambda: False
+                    elif case == "changed button":
+                        fixture.explorer_windows[704] = (712, 710)
+                    elif case == "opened flyout":
+                        fixture.flyout_visible = True
+                    elif case == "changed app owner":
+                        fixture.owner = 606
+                    elif case == "changed app thread":
+                        fixture.owner_thread = 607
+                    elif case == "app popup":
+                        fixture.show_after = fixture.now
+                    else:
+                        fixture.now = 15.0
+                    return True
+
+                fixture.controller.chevron_identity = verify
+                if case == "visible icon":
+                    out = StringIO()
+                    self.run_tray(fixture, "Открыть", out)
+                    self.assertEqual([post[2] for post in fixture.posts], [6002, 0x0111])
+                    self.assertEqual(fixture.clicks, [])
+                    self.assertEqual(out.getvalue(), "")
+                else:
+                    self.assert_refused(fixture, r"tray overflow|tray ownership changed during shell diagnostic")
+
+    def test_click_failure_missing_transition_and_loss_of_ownership_never_send_command(self):
+        for case, reason in (("send failed", "click failed"), ("icon only", "transition timeout"),
+                             ("flyout only", "transition timeout"), ("shell closes flyout", "list closed"),
+                             ("Explorer exits", "Explorer process"), ("app exits", "app exited"),
+                             ("new thread", "ownership changed"), ("unknown rect", "post-click readiness")):
+            with self.subTest(case=case):
+                fixture = OverflowFixture()
+
+                def click(*args):
+                    result = fixture.send_timeout(*args)
+                    if case == "send failed":
+                        return False
+                    if case == "icon only":
+                        fixture.flyout_visible = False
+                    elif case in ("flyout only", "shell closes flyout"):
+                        fixture.icon_ready = False
+                        if case == "shell closes flyout":
+                            # The list closes while the fresh S_OK is read.
+                            def disappearing_icon():
+                                fixture.flyout_visible = False
+                                return 0
+                            fixture.rect = disappearing_icon
+                    elif case == "Explorer exits":
+                        fixture.controller.wait_handle = lambda *_: 0
+                    elif case == "app exits":
+                        def exited():
+                            tray.require(False, "owned app exited")
+                        fixture.controller.alive = exited
+                    elif case == "new thread":
+                        fixture.owner_thread = 607
+                    else:
+                        fixture.rect = lambda: None
+                    return result
+
+                fixture.controller.send_timeout = click
+                self.assert_refused(fixture, reason, clicks=1, action="Выход")
+
+    def test_popup_substitution_and_shell_dismissal_are_distinguished(self):
+        for tampered in (False, True):
+            with self.subTest(tampered=tampered):
+                fixture = OverflowFixture()
+
+                def open_menu():
+                    # The shell may dismiss the overflow as the real menu appears.
+                    fixture.flyout_visible = False
+                    return True
+
+                fixture.on_post = open_menu
+                if tampered:
+                    def replace_menu(hwnd, kind, item, output):
+                        if not fixture.menu(hwnd, kind, item, output):
+                            return False
+                        if fixture.events.count(("observed menu", hwnd)) > 1:
+                            output._obj.menu = 608
+                        return True
+
+                    fixture.controller.menu_info = replace_menu
+                    fixture.controller.menu_count = lambda menu: 2 if menu in (604, 608) else -1
+                    fixture.controller.menu_text = lambda menu, *args: fixture.menu_text(604, *args)
+                    fixture.controller.menu_id = lambda menu, index: (37001, 47001)[index]
+                    self.assert_refused(fixture, "observed menu changed", clicks=1, callbacks=1, notice=fixture.notice)
+                else:
+                    out = StringIO()
+                    self.run_tray(fixture, "Открыть", out)
+                    # A second legitimate action can now use a visible icon, but
+                    # neither action should toggle the shell again automatically.
+                    self.run_tray(fixture, "Выход", out)
+                    self.assertEqual(len(fixture.clicks), 1)
+                    self.assertEqual([post[2:4] for post in fixture.posts],
+                                     [(6002, 0), (0x0111, 37001), (6002, 0), (0x0111, 47001)])
+                    self.assertEqual(out.getvalue(), fixture.notice)
+
+    def test_expired_exit_attempt_is_not_replayed(self):
+        fixture = OverflowFixture()
+
+        def timed_out(*args):
+            fixture.send_timeout(*args)
+            fixture.flyout_visible = fixture.icon_ready = False
+            return False
+
+        fixture.controller.send_timeout = timed_out
+        self.assert_refused(fixture, "click failed", clicks=1, action="Выход")
+        self.assert_refused(fixture, "click already attempted", clicks=1, action="Выход")
+
+    def test_shell_can_close_after_the_ready_sample_during_app_window_check(self):
+        fixture = OverflowFixture()
+        ready_sample = False
+
+        def rect():
+            nonlocal ready_sample
+            ready_sample = fixture.flyout_visible
+            return 0 if ready_sample else 1
+
+        def app_windows(*args):
+            if ready_sample:
+                fixture.flyout_visible = False
+            return fixture.enum_thread(*args)
+
+        fixture.rect = rect
+        fixture.controller.enum_thread = app_windows
+        self.assert_refused(fixture, "list closed before callback", clicks=1)
+
+    def test_shell_close_during_final_callback_owner_lookup_blocks_callback_and_notice(self):
+        fixture = OverflowFixture()
+
+        def close_flyout():
+            # S_OK may still be cached even though Explorer has already hidden the list.
+            fixture.flyout_visible = False
+
+        fixture.during_callback_owner_lookup(close_flyout)
+        self.assert_refused(fixture, "list closed before callback", clicks=1)
+
+    def test_owner_change_during_final_explorer_check_blocks_callback_and_notice(self):
+        for field in ("PID", "TID"):
+            with self.subTest(field=field):
+                fixture = OverflowFixture()
+                visible = fixture.controller.visible
+                visible_list_checks = 0
+
+                def reused_window_pid(hwnd, output):
+                    thread = fixture.pid(hwnd, output)
+                    if hwnd == fixture.owner:
+                        output._obj.value = 615
+                    return thread
+
+                def visible_with_owner_race(hwnd):
+                    nonlocal visible_list_checks
+                    shown = visible(hwnd)
+                    if hwnd == fixture.flyout and shown:
+                        visible_list_checks += 1
+                        if visible_list_checks == 2:
+                            if field == "PID":
+                                fixture.controller.pid = reused_window_pid
+                            else:
+                                fixture.owner_thread = 607
+                    return shown
+
+                fixture.controller.visible = visible_with_owner_race
+                self.assert_refused(fixture, "ownership changed", clicks=1)
+
+    def test_first_hidden_flyout_cannot_be_replaced_with_a_visible_window(self):
+        fixture = OverflowFixture()
+        del fixture.parents[705]  # No list existed before the click.
+
+        def click(*args):
+            accepted = fixture.send_timeout(*args)
+            fixture.parents[705] = None  # The first snapshot sees hidden A.
+            fixture.flyout_visible = fixture.icon_ready = False
+            return accepted
+
+        sleep = fixture.sleep
+
+        def replace_then_show(seconds):
+            sleep(seconds)
+            if fixture.clicks and fixture.flyout == 705:
+                del fixture.parents[705]
+                fixture.flyout = 706  # A different window becomes visible in the same Explorer process.
+                fixture.parents[706], fixture.classes[706], fixture.explorer_windows[706] = (
+                    None, "NotifyIconOverflowWindow", (711, 710))
+                fixture.flyout_visible = fixture.icon_ready = True
+
+        fixture.controller.send_timeout = click
+        fixture.sleep = replace_then_show
+        self.assert_refused(fixture, "list changed after click", clicks=1)
+
+    def test_popup_replaced_during_dismissal_cannot_authorize_old_command(self):
+        fixture = OverflowFixture()
+        replaced_at = None
+
+        def send(*args):
+            nonlocal replaced_at
+            accepted = fixture.send_timeout(*args)
+            if args[1] == 0x001F:
+                fixture.popup = 609  # A different #32768 on the same thread.
+                fixture.show_after = replaced_at = fixture.now
+            return accepted
+
+        def enum_thread(*args):
+            if replaced_at is not None and fixture.now > replaced_at:
+                fixture.show_after = None
+            return fixture.enum_thread(*args)
+
+        fixture.controller.send_timeout = send
+        fixture.controller.enum_thread = enum_thread
+        self.assert_refused(fixture, "menu replaced during dismissal", clicks=1, callbacks=1,
+                            cancels=((601, 0x001F, 0, 0),), notice=fixture.notice)
+
+    def test_slow_win32_rechecks_cannot_reuse_stale_icon_samples(self):
+        for case in ("before click", "before callback"):
+            with self.subTest(case=case):
+                fixture = OverflowFixture()
+                if case == "before click":
+                    def app_windows(*args):
+                        if fixture.events:
+                            fixture.now += 0.3
+                        return fixture.enum_thread(*args)
+                    fixture.controller.enum_thread = app_windows
+                    self.assert_refused(fixture, "stale pre-click sample")
+                else:
+                    def slow_owner_lookup():
+                        fixture.now += 0.3
+                    fixture.during_callback_owner_lookup(slow_owner_lookup)
+                    self.assert_refused(fixture, "window message deadline", clicks=1)
+
+    def test_uia_query_is_silent_scoped_and_wrong_role_is_not_authorized(self):
+        fixture = OverflowFixture()
+        fixture.controller.chevron_identity = tray.OwnedWindows.chevron_identity.__get__(fixture.controller)
+
+        def run(args, **options):
+            self.assertEqual(args[0], str(fixture.system_directory / "WindowsPowerShell/v1.0/powershell.exe"))
+            self.assertEqual(args[1:5], ["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand"])
+            self.assertEqual(len(args), 6)
+            self.assertEqual(options, {"cwd": fixture.system_directory, "env": {"SystemRoot": str(fixture.windows_directory)},
+                                       "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                                       "stderr": subprocess.DEVNULL, "timeout": 3, "creationflags": 0x08000000})
+            return subprocess.CompletedProcess(args, 2)  # Existing element, not a UIA Button.
+
+        with patch.object(subprocess, "run", side_effect=run):
+            self.assert_refused(fixture, "chevron UI Automation control type")
+
+    def test_failures_keep_fixed_stage_and_distinct_tray_locations_without_output_data(self):
+        cli = FailureAnnotationTest()
+        locations = []
+        for stage, mode in (("I605", "identity"), ("I606", "click"), ("I615", "menu")):
+            with self.subTest(stage=stage):
+                fixture = OverflowFixture()
+                if mode == "identity":
+                    fixture.controller.chevron_identity = lambda *_: False
+                elif mode == "click":
+                    def fail_click(*_):
+                        raise OSError(cli.marker)
+                    fixture.controller.send_timeout = fail_click
+                else:
+                    def fail_menu(*_):
+                        raise OSError(cli.marker)
+                    fixture.controller.menu_info = fail_menu
+
+                def fail():
+                    try:
+                        self.run_tray(fixture, "Открыть" if stage == "I605" else "Выход", StringIO())
+                    except Exception:
+                        raise RuntimeError(f"Windows installer acceptance failed at fixture {stage}") from None
+
+                observed, lines = cli.cli_failure(fail)
+                self.assertEqual(lines, [f"::error::Windows installer acceptance failed at fixture {stage}"])
+                self.assertRegex(observed[-1], r"\Atray:[1-9][0-9]*\Z")
+                locations.append(observed[-1])
+                self.assertNotIn(0x0111, [post[2] for post in fixture.posts])
+        self.assertEqual(len(set(locations)), 3)
 
 
 class DeliveryEvidenceTest(unittest.TestCase):

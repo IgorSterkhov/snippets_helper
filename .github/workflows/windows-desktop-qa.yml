@@ -206,6 +206,7 @@ jobs:
             test_windows_mcp_installed_write.TrayReadinessTest.test_incomplete_thread_enumeration_after_cancel_does_not_prove_dismissal `
             test_windows_mcp_installed_write.TrayReadinessTest.test_preflight_reply_arriving_during_terminal_probe_is_not_timeout_evidence `
             test_windows_mcp_installed_write.TrayReadinessTest.test_popup_first_observed_after_deadline_is_not_acted_on `
+            test_windows_mcp_installed_write.TrayOverflowTest `
             test_windows_mcp_installed_write.PublicationProxyTest.test_local_deny_proxy_observes_telegraph_and_never_tunnels
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare exactly two disposable WSL2 test executables
@@ -349,7 +350,21 @@ jobs:
       - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.installer.outcome == 'success' && steps.isolation_guard.outcome == 'success' }}
         shell: pwsh
+        env:
+          KH_QA_TRAY_OVERFLOW_CANDIDATE: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/qa/windows-desktop-smoke' &&
+            github.event.before == '5ad6b625736e06cd1681278729456c2a36a1731e' &&
+            github.event.after == github.sha && github.run_attempt == '1' &&
+            contains(github.event.head_commit.message, '[tray-qa15]') && '1' || '0' }}
         run: |
+          $env:KH_QA_TRAY_OVERFLOW = '0'
+          if ($env:KH_QA_TRAY_OVERFLOW_CANDIDATE -ceq '1') {
+            # Actions contains() is case-insensitive. The one-time opt-in is literal.
+            try {
+              $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+              if (([string]$event.head_commit.message).Contains('[tray-qa15]')) { $env:KH_QA_TRAY_OVERFLOW = '1' }
+            } catch { } # Unverified event stays opted out; never print event data.
+          }
           python -m pip install --disable-pip-version-check playwright==1.56.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $lines = @(python desktop-rust/scripts/windows_conflict_smoke.py --require-installer)
@@ -364,7 +379,9 @@ jobs:
           $diagnostic = '\A::error::(?:Windows fixture failed at ' + $location + '(?: -> ' + $location + '){0,23}' +
             '|Windows installer acceptance failed at fixture I[0-9]{3}' +
             '|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)\z'
-          $lines | Where-Object { $_ -cin $markers -or $_ -cmatch $diagnostic } | Write-Output
+          $overflowNotice = '::notice::QA tray overflow visible and owned icon ready'
+          $lines | Where-Object { $_ -cin $markers -or $_ -cmatch $diagnostic -or
+            ($env:KH_QA_TRAY_OVERFLOW -ceq '1' -and $_ -ceq $overflowNotice) } | Write-Output
           if ($result -ne 0) { exit $result }
           foreach ($marker in $markers) {
             if (@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1) {

@@ -1,9 +1,12 @@
-"""Target only windows of the exact disposable installed process; no global input."""
+"""Target the disposable installed app and its opt-in QA tray control; no global input."""
 
+import base64
 import ctypes
 from ctypes import wintypes as W
+import os
 from pathlib import Path
 from queue import Empty, Queue
+import subprocess
 import threading
 import time
 
@@ -12,6 +15,21 @@ from windows_mcp_write_profile import exact_path, file_id, require
 
 
 E_FAIL = -2147467259
+OVERFLOW_NOTICE = "::notice::QA tray overflow visible and owned icon ready"
+
+
+def tray_overflow_allowed():
+    expected = {
+        "KH_QA_TRAY_OVERFLOW": "1", "GITHUB_REPOSITORY": "IgorSterkhov/snippets_helper",
+        "GITHUB_JOB": "disposable-profile", "RUNNER_OS": "Windows", "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+    if any(os.environ.get(key) != value for key, value in expected.items()):
+        return False
+    try:
+        return windows_roots() is not None
+    except (RuntimeError, OSError, KeyError):
+        return False
 
 
 class MENUINFO(ctypes.Structure):
@@ -75,6 +93,7 @@ class OwnedWindows:
                 and exe == tmp / "nsis-current-user/keyboard-helper.exe", "owned app location")
         self.proc, self.exe = process, exact_path(exe)
         self.exe_id = file_id(exe)
+        self._overflow_attempts = set()
         user = ctypes.WinDLL("user32", use_last_error=True)
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self.callback = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
@@ -90,6 +109,8 @@ class OwnedWindows:
         self.class_name = bind(user, "GetClassNameW", ctypes.c_int, W.HWND, W.LPWSTR, ctypes.c_int)
         self.title = bind(user, "GetWindowTextW", ctypes.c_int, W.HWND, W.LPWSTR, ctypes.c_int)
         self.visible = bind(user, "IsWindowVisible", W.BOOL, W.HWND)
+        self.enabled = bind(user, "IsWindowEnabled", W.BOOL, W.HWND)
+        self.find_child = bind(user, "FindWindowExW", W.HWND, W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR)
         self.post = bind(user, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
         self.send_timeout = bind(user, "SendMessageTimeoutW", W.LPARAM, W.HWND, W.UINT, W.WPARAM, W.LPARAM,
                                  W.UINT, W.UINT, ctypes.POINTER(W.WPARAM))
@@ -99,6 +120,11 @@ class OwnedWindows:
         self.menu_id = bind(user, "GetMenuItemID", W.UINT, W.HMENU, ctypes.c_int)
         self.image = bind(kernel, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD,
                           W.LPWSTR, ctypes.POINTER(W.DWORD))
+        self.open_process = bind(kernel, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+        self.wait_handle = bind(kernel, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
+        self.close_handle = bind(kernel, "CloseHandle", W.BOOL, W.HANDLE)
+        self.windows_directory = bind(kernel, "GetSystemWindowsDirectoryW", W.UINT, W.LPWSTR, W.UINT)
+        self.system_directory = bind(kernel, "GetSystemDirectoryW", W.UINT, W.LPWSTR, W.UINT)
         self.get_cursor_pos = self.shell_rect = self.get_shell_window = self._rect_pending = None
         try:
             self.get_cursor_pos = bind(user, "GetCursorPos", W.BOOL, ctypes.POINTER(POINT))
@@ -124,10 +150,14 @@ class OwnedWindows:
                 and Path(buf.value) == self.exe and file_id(exact_path(self.exe)) == self.exe_id,
                 "owned process image")
 
-    def thread(self, hwnd):
+    def window_identity(self, hwnd):
         owner = W.DWORD()
         thread = self.pid(hwnd, ctypes.byref(owner))
-        return thread if owner.value == self.proc.pid else 0
+        return thread, owner.value
+
+    def thread(self, hwnd):
+        thread, pid = self.window_identity(hwnd)
+        return thread if pid == self.proc.pid else 0
 
     @staticmethod
     def text(getter, hwnd):
@@ -171,10 +201,14 @@ class OwnedWindows:
         require(len(found) <= 1, "ambiguous app window")
         return found[0] if found else None
 
-    def send(self, hwnd, getter, name, message, wparam=0, lparam=0, *, thread=None):
+    def send(self, hwnd, getter, name, message, wparam=0, lparam=0, *, thread=None, deadline=None, before_post=None):
         require(self.find(getter, name) == hwnd, "window ownership changed")
+        if before_post is not None:
+            before_post()
+        # A shell recheck can outlive the app HWND's ownership.
         current_thread = self.thread(hwnd)
         require(current_thread and (thread is None or current_thread == thread), "window ownership changed")
+        require(deadline is None or time.monotonic() < deadline, "owned window message deadline")
         require(self.post(hwnd, message, wparam, lparam), "owned window message")
 
     def hide_main(self):
@@ -261,8 +295,183 @@ class OwnedWindows:
         hr, shell_window_seen = self.probe_rect(owner, thread, sample_until, terminal=terminal) or (None, None)
         return cursor, hr, shell_window_seen
 
+    @staticmethod
+    def native_directory(getter):
+        buf = ctypes.create_unicode_buffer(32768)
+        require(0 < getter(buf, len(buf)) < len(buf) and Path(buf.value).is_absolute(), "tray system directory")
+        return Path(buf.value)
+
+    def chevron_identity(self, hwnd, pid, deadline):
+        """UI Automation observes this one HWND; the child gets no profile or test secrets."""
+        if not (0 < hwnd <= 0xffffffff and 0 < pid <= 0xffffffff):
+            return False
+        root = self.native_directory(self.windows_directory)
+        system = self.native_directory(self.system_directory)
+        powershell = system / "WindowsPowerShell/v1.0/powershell.exe"
+        # NativeWindowHandle is a signed Int32; compare the unsigned HWND bits.
+        script = f"""
+$ErrorActionPreference = 'Stop'
+try {{
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    # Reflection provides a managed caller for .NET UIA's default proxy initialization.
+    $element = [System.Windows.Automation.AutomationElement].GetMethod('FromHandle').Invoke($null, [object[]]@([IntPtr]([long]{hwnd})))
+    $item = $element.Current
+    if ($item.ProcessId -ne {pid} -or (([long]$item.NativeWindowHandle) -band 4294967295L) -ne {hwnd}) {{ exit 1 }}
+    if ($item.ControlType.Id -ne 50000) {{ exit 2 }}
+    if ([string]::Equals($item.Name, 'Notification Chevron', [StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($item.Name, 'Show hidden icons', [StringComparison]::OrdinalIgnoreCase)) {{ exit 0 }}
+}} catch {{ exit 3 }}
+exit 1
+"""
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-NoLogo",
+                                     "-EncodedCommand", encoded], cwd=system, env={"SystemRoot": str(root)},
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=min(3, remaining), creationflags=0x08000000)  # CREATE_NO_WINDOW
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        require(result.returncode != 2, "tray overflow chevron UI Automation control type")
+        return result.returncode == 0 if result.returncode in (0, 1) else None
+
+    def overflow_windows(self, shell, shell_identity, process):
+        require(self.wait_handle(process, 0) == 0x102, "tray overflow Explorer process")  # WAIT_TIMEOUT: still live
+        require(self.get_shell_window() == shell and self.window_identity(shell) == shell_identity,
+                "tray overflow Explorer ownership changed")
+        top = {"Shell_TrayWnd": [], "NotifyIconOverflowWindow": []}
+        seen_shell = False
+        complete = True
+
+        @self.callback
+        def visit(hwnd, _):
+            nonlocal seen_shell, complete
+            try:
+                seen_shell |= hwnd == shell
+                kind = self.text(self.class_name, hwnd)
+                if kind in top:
+                    top[kind].append(hwnd)
+                return bool(kind)
+            except Exception:
+                # Never print callback exceptions or window data from ctypes.
+                complete = False
+                return False
+
+        # EnumWindows uses this thread's desktop, as does the owned app lookup.
+        require(self.enum(visit, 0) and complete and seen_shell, "tray overflow Explorer desktop")
+        bars = top["Shell_TrayWnd"]
+        require(len(bars) == 1, "tray overflow unique taskbar")
+        bar = bars[0]
+        notify = self.find_child(bar, None, "TrayNotifyWnd", None)
+        require(notify and not self.find_child(bar, notify, "TrayNotifyWnd", None), "tray overflow notification area")
+        button = self.find_child(notify, None, "Button", None)
+        require(button and not self.find_child(notify, button, "Button", None), "tray overflow unique chevron")
+        pid = shell_identity[1]
+        chain = tuple((hwnd, *self.window_identity(hwnd)) for hwnd in (bar, notify, button))
+        require(all(tid and owner == pid for _, tid, owner in chain), "tray overflow child ownership")
+        require(all(self.visible(hwnd) and self.enabled(hwnd) for hwnd, _, _ in chain),
+                "tray overflow chevron not available")
+        lists = top["NotifyIconOverflowWindow"]
+        require(len(lists) <= 1, "tray overflow unique list")
+        flyout = lists[0] if lists else None
+        if flyout:
+            tid, owner = self.window_identity(flyout)
+            require(tid and owner == pid, "tray overflow list ownership")
+            return chain, (flyout, tid), bool(self.visible(flyout))
+        return chain, None, False
+
+    def reveal_overflow(self, owner, thread, find_popup, deadline, action, post_callback):
+        require(time.monotonic() < deadline, "tray overflow preparation deadline")
+        shell = self.get_shell_window() if self.get_shell_window else None
+        require(shell, "tray overflow Explorer shell")
+        identity = self.window_identity(shell)
+        require(all(identity) and identity[1] != self.proc.pid, "tray overflow Explorer PID")
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION. Never obtain a write handle.
+        process = self.open_process(0x101000, False, identity[1])
+        require(process, "tray overflow Explorer handle")
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            count = W.DWORD(len(buf))
+            require(self.image(process, 0, buf, ctypes.byref(count))
+                    and Path(buf.value) == self.native_directory(self.windows_directory) / "explorer.exe",
+                    "tray overflow Explorer image")
+
+            def windows():
+                return self.overflow_windows(shell, identity, process)
+
+            def sample():
+                now = time.monotonic()
+                state = self.probe_popup_dependencies(owner, thread, min(now + 0.05, deadline))
+                # The subsequent ownership checks consume part of the same
+                # small freshness window; a slow check cannot license input.
+                return state[:2], min(now + 0.25, deadline)
+
+            chain, original_list, visible = windows()
+            require(not visible, "tray overflow list initially closed")
+            button = chain[-1][0]
+            verified = self.chevron_identity(button, identity[1], deadline)
+            require(verified is not None, "tray overflow UI Automation query failed or timed out")
+            require(verified, "tray overflow chevron UI Automation identity")
+            (cursor, hr), fresh_until = sample()
+            require(cursor is True and hr in (0, 1), "tray overflow pre-click readiness")
+            require(find_popup() is None, "tray overflow app menu before click")
+            require(windows() == (chain, original_list, False), "tray overflow target changed before click")
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            require(remaining_ms > 0, "tray overflow pre-click deadline")
+            require(time.monotonic() < fresh_until, "tray overflow stale pre-click sample")
+            if hr == 0:  # The ordinary icon recovered during the UIA lookup.
+                return False
+            require(action not in self._overflow_attempts, "tray overflow click already attempted for this action")
+            self._overflow_attempts.add(action)
+            result = W.WPARAM()
+            # BM_CLICK only on the verified control. Never retry a failed or
+            # timed-out send: Explorer may already have processed the message.
+            require(self.send_timeout(button, 0x00F5, 0, 0, 0x23, min(1500, remaining_ms), ctypes.byref(result)),
+                    "tray overflow click failed or timed out")
+
+            def check_list(current, expected):
+                current_chain, current_list, shown = current
+                require(current_chain == chain, "tray overflow chevron changed after click")
+                require(expected is None or current_list == expected, "tray overflow list changed after click")
+                return current_list, shown
+
+            observed_visible = False
+            known_list = original_list
+            while time.monotonic() < deadline:
+                require(find_popup() is None, "tray overflow app menu before callback")
+                known_list, shown = check_list(windows(), known_list)
+                require(shown or not observed_visible, "tray overflow list closed while waiting for icon")
+                if shown:
+                    (cursor, hr), fresh_until = sample()
+                    require(cursor is True and hr in (0, 1), "tray overflow post-click readiness")
+                    require(find_popup() is None, "tray overflow app menu while confirming icon")
+
+                    def check_visible_list():
+                        _, still_shown = check_list(windows(), known_list)
+                        require(still_shown, "tray overflow list closed before callback")
+
+                    if hr == 0:
+                        require(time.monotonic() < fresh_until, "tray overflow stale post-click sample")
+                        # send() rechecks the app owner; only then recheck Explorer
+                        # and post, with the original Explorer process handle held.
+                        post_callback(fresh_until, check_visible_list)
+                        return True
+                    check_visible_list()
+                observed_visible = shown
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.1, remaining))
+            require(False, "tray overflow visible list and icon transition timeout")
+        finally:
+            require(self.close_handle(process), "tray overflow release Explorer handle")
+
     def tray(self, action):
         require(action in ("Открыть", "Выход"), "tray action")
+        deadline = time.monotonic() + 15
         tray_class = "tray_icon_app"
         owner = wait_for(lambda: self.find(self.class_name, tray_class), "tray owner")
         thread = self.thread(owner)
@@ -274,8 +483,8 @@ class OwnedWindows:
             return self.find(self.class_name, "#32768", thread=thread, witness=(owner, tray_class))
 
         start = time.monotonic()
-        deadline = start + 15
-        ready_until = start + 1
+        ready_until = min(start + 1, deadline)
+        cursor = hr = None
         while time.monotonic() < ready_until:
             require(find_popup() is None, "tray menu initially closed")
             cursor, hr, _ = self.probe_popup_dependencies(owner, thread, min(time.monotonic() + 0.05, ready_until))
@@ -285,9 +494,19 @@ class OwnedWindows:
             if remaining > 0:
                 time.sleep(min(0.1, remaining))
         require(find_popup() is None, "tray menu initially closed")
-        # 6002 with WM_RBUTTONDOWN, as consumed by tray-icon 0.21.3. Local
-        # probes are advisory: still send once if either is negative or unknown.
-        self.send(owner, self.class_name, tray_class, 6002, 0, 0x0204, thread=thread)
+
+        def post_callback(until, before_post=None):
+            # 6002 with WM_RBUTTONDOWN, as consumed by tray-icon 0.21.3.
+            self.send(owner, self.class_name, tray_class, 6002, 0, 0x0204, thread=thread,
+                      deadline=until, before_post=before_post)
+
+        revealed = (cursor is True and hr == 1 and tray_overflow_allowed()
+                    and self.reveal_overflow(owner, thread, find_popup, deadline, action, post_callback))
+        if revealed:
+            print(OVERFLOW_NOTICE, flush=True)
+        else:
+            # Local probes remain advisory on the ordinary path.
+            post_callback(deadline)
 
         timeout_state = None
         popup = None
@@ -322,14 +541,23 @@ class OwnedWindows:
                 require(0 < identifier <= 0xffff and identifier not in items.values(), "tray item ID")
                 items[buf.value] = identifier
             require(set(items) == {"Открыть", "Выход"}, "expected app tray labels")
-            return items
+            return info.menu, items
 
-        items = wait_for(read_menu, "app tray menu")
+        menu = wait_for(read_menu, "app tray menu")
         require(find_popup() == popup, "tray menu changed before cancel")
+        if revealed:
+            require(read_menu() == menu and find_popup() == popup, "tray overflow observed menu changed")
         result = W.WPARAM()
         require(self.send_timeout(owner, 0x001F, 0, 0, 0x0002, 1500, ctypes.byref(result)), "cancel owned menu")
-        wait_for(lambda: find_popup() is None, "tray popup dismissed")
-        self.send(owner, self.class_name, tray_class, 0x0111, items[action], thread=thread)  # observed WM_COMMAND
+
+        def dismissed():
+            current = find_popup()
+            if revealed:
+                require(current is None or current == popup, "tray overflow menu replaced during dismissal")
+            return current is None
+
+        wait_for(dismissed, "tray popup dismissed")
+        self.send(owner, self.class_name, tray_class, 0x0111, menu[1][action], thread=thread)  # observed WM_COMMAND
 
     def quit(self):
         self.tray("Выход")
