@@ -328,15 +328,17 @@ try {{
 exit 10
 """
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        remaining = deadline - time.monotonic()
+        started = time.monotonic()
+        remaining = deadline - started
         require(remaining > 0, "tray overflow UI Automation deadline before start")
+        allowance = min(8, remaining)
         launch_failed = timed_out = False
         result = None
         try:
             result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-NoLogo",
                                      "-EncodedCommand", encoded], cwd=system, env={"SystemRoot": str(root)},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=min(3, remaining), creationflags=0x08000000)  # CREATE_NO_WINDOW
+                                    timeout=allowance, creationflags=0x08000000)  # CREATE_NO_WINDOW
         except OSError:
             launch_failed = True
         except subprocess.TimeoutExpired:
@@ -345,7 +347,9 @@ exit 10
         # exceptions (including any child data) are not kept in the chain.
         require(not launch_failed, "tray overflow UI Automation could not start")
         require(not timed_out, "tray overflow UI Automation child timed out")
-        require(time.monotonic() < deadline, "tray overflow UI Automation returned after deadline")
+        returned = time.monotonic()
+        require(returned < deadline and returned - started < allowance,
+                "tray overflow UI Automation returned after deadline")
         require(type(result) is subprocess.CompletedProcess and type(result.returncode) is int,
                 "tray overflow UI Automation malformed child result")
         status = result.returncode

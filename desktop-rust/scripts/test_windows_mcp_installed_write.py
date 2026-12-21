@@ -1142,7 +1142,7 @@ class TrayOverflowTest(unittest.TestCase):
             self.assertEqual(len(args), 6)
             self.assertEqual(options, {"cwd": fixture.system_directory, "env": {"SystemRoot": str(fixture.windows_directory)},
                                        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                                       "stderr": subprocess.DEVNULL, "timeout": 3, "creationflags": 0x08000000})
+                                       "stderr": subprocess.DEVNULL, "timeout": 8, "creationflags": 0x08000000})
             return subprocess.CompletedProcess(args, 11)  # Existing element, not a UIA Button.
 
         with patch.object(subprocess, "run", side_effect=run):
@@ -1178,7 +1178,7 @@ class TrayOverflowTest(unittest.TestCase):
                 if outcome == "start":
                     raise OSError(cli.marker)
                 if outcome == "timeout":
-                    raise subprocess.TimeoutExpired(cli.marker, 3, output=cli.marker, stderr=cli.marker)
+                    raise subprocess.TimeoutExpired(cli.marker, options["timeout"], output=cli.marker, stderr=cli.marker)
                 if outcome == "after":
                     fixture.now = 15.0
                     return subprocess.CompletedProcess(args, 0, stdout=cli.marker, stderr=cli.marker)
@@ -1202,6 +1202,42 @@ class TrayOverflowTest(unittest.TestCase):
 
         self.assertEqual(len(set(locations.values())), len(cases), locations)
         self.assertEqual(reasons, {outcome: "Windows write fixture guard: " + reason for outcome, reason in cases})
+
+    def test_slow_uia_deadline_and_owner_recheck(self):
+        for case in ("success", "remaining", "timeout", "late", "owner",
+                     "before local", "at local", "after local", "at remaining", "after remaining"):
+            with self.subTest(case=case):
+                fixture = OverflowFixture()
+                fixture.controller.chevron_identity = tray.OwnedWindows.chevron_identity.__get__(fixture.controller)
+                if case in ("remaining", "at remaining", "after remaining"):
+                    original = fixture.controller.system_directory
+                    def delayed_path(buf, size):
+                        fixture.now = 10.0
+                        return original(buf, size)
+                    fixture.controller.system_directory = delayed_path
+                def child(args, **options):
+                    self.assertAlmostEqual(options["timeout"], 5 if case in ("remaining", "at remaining", "after remaining") else 8)
+                    if case == "timeout":
+                        raise subprocess.TimeoutExpired(args, options["timeout"])
+                    fixture.now += {"late": 15, "before local": 7.99, "at local": 8,
+                                    "after local": 8.05, "at remaining": 5, "after remaining": 5.05}.get(case, 3.55)
+                    if case == "owner":
+                        fixture.explorer_windows[704] = (711, 999)
+                    return subprocess.CompletedProcess(args, 0)
+                out = StringIO()
+                with patch.object(subprocess, "run", side_effect=child) as run:
+                    if case in ("success", "remaining", "before local"):
+                        self.run_tray(fixture, "Открыть", out)
+                        self.assertEqual([click[:4] for click in fixture.clicks], [(704, 0x00F5, 0, 0)])
+                        self.assertEqual([post[1:] for post in fixture.posts],
+                                         [(601, 6002, 0, 0x0204), (601, 0x0111, 37001, 0)])
+                        self.assertIn(("observed menu", 602), fixture.events)
+                        self.assertEqual(out.getvalue(), fixture.notice)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            self.run_tray(fixture, "Открыть", out)
+                        self.assertEqual((fixture.clicks, fixture.posts, fixture.cancels, out.getvalue()), ([], [], [], ""))
+                    self.assertEqual(run.call_count, 1)
 
     def test_uia_ignores_untrusted_output_and_rejects_non_integer_status(self):
         for outcome in (0, False):

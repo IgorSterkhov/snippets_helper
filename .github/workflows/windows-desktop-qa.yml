@@ -353,16 +353,16 @@ jobs:
         env:
           KH_QA_TRAY_OVERFLOW_CANDIDATE: >-
             ${{ github.event_name == 'push' && github.ref == 'refs/heads/qa/windows-desktop-smoke' &&
-            github.event.before == '0947f77f2d195893b7fa04757545c0a9eaefc43b' &&
+            github.event.before == '5a400e7923a4266b3759853970dc555f283a1cb6' &&
             github.event.after == github.sha && github.run_attempt == '1' &&
-            contains(github.event.head_commit.message, '[tray-qa16]') && '1' || '0' }}
+            contains(github.event.head_commit.message, '[tray-qa17]') && '1' || '0' }}
         run: |
           $env:KH_QA_TRAY_OVERFLOW = '0'
           if ($env:KH_QA_TRAY_OVERFLOW_CANDIDATE -ceq '1') {
             # Actions contains() is case-insensitive. The one-time opt-in is literal.
             try {
               $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-              if (([string]$event.head_commit.message).Contains('[tray-qa16]')) { $env:KH_QA_TRAY_OVERFLOW = '1' }
+              if (([string]$event.head_commit.message).Contains('[tray-qa17]')) { $env:KH_QA_TRAY_OVERFLOW = '1' }
             } catch { } # Unverified event stays opted out; never print event data.
           }
           python -m pip install --disable-pip-version-check playwright==1.56.0
