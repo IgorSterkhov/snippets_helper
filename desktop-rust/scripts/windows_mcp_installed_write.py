@@ -200,6 +200,31 @@ def validate_conflict_and_revoke(browser, main, page_named, evidence, call, setu
             "user recovery worked with MCP disabled")
 
 
+def _assert_released(profile):
+    roaming, _, runner = windows_roots()
+    require(roaming == profile.roaming and runner == profile.runner_temp, "released helper provenance")
+    profile.check_paths(profile.db, profile.helper)
+    assert_executable_released(profile.helper)
+
+
+def _interrupt_for_restart(owned, hidden_main, profile, setup, token, request):
+    bridge = _Bridge(profile.helper, profile.endpoint, token)
+    try:
+        bridge.initialize()
+        profile.attest(profile.db, profile.helper, setup, bridge.call)
+        bridge.ping()
+        require(not owned.main_visible(hidden_main), "original main still hidden")
+        require(not bridge.process.stdin.closed and bridge.process.poll() is None,
+                "live idle helper before interruption")
+        owned.interrupt()
+        bridge.wait_for_installer_exit(disconnected=True)
+    finally:
+        bridge.close()
+    _assert_released(profile)
+    deny_replay(profile, setup, token, request, endpoint_present=False)
+    _no_existing_processes()
+
+
 def run_installed_write(*, pw, installed_app, installed_bridge, db, tmp, fixture, app, page_named, staged_hash):
     stage = "I601"
     try:
@@ -259,8 +284,8 @@ def run_installed_write(*, pw, installed_app, installed_bridge, db, tmp, fixture
                     operation = initial["operation_id"]
                     batch = evidence.affected | evidence.defaults
                     refusal(mode, checkpoint, batch)
-                    require(not owned.visible(hidden_main) and evidence.content_matches("pending", edited=True),
-                            "locally committed while in the tray and push refused")
+                    require(not owned.main_visible(hidden_main) and evidence.content_matches("pending", edited=True),
+                            "locally committed while the main window was hidden and push refused")
                     snapshot = evidence.rows(), evidence.backup()
                     same = receipt(apply(profile, setup, call, request), request, replayed=True)
                     require(same == {**initial, "replayed": True}, "same-process receipt replay")
@@ -271,25 +296,12 @@ def run_installed_write(*, pw, installed_app, installed_bridge, db, tmp, fixture
                 stage = "I605"
                 reject_stale_save(standalone, editor, selection_before)
                 single(evidence, operation, request, snapshot)
-                owned.tray("Открыть")
-                wait_for(lambda: owned.visible(hidden_main), "main shown by tray")
+                require(not owned.main_visible(hidden_main), "original main still hidden")
                 text(card(main).locator(".note-card-preview"), evidence.group[0][5])
                 text(main.get_by_test_id("mcp-activity"), "MCP · 1")
 
                 stage = "I606"
-                bridge = _Bridge(installed_bridge, profile.endpoint, token)
-                try:
-                    bridge.initialize()
-                    profile.attest(db, installed_bridge, setup, bridge.call)
-                    bridge.ping()
-                    require(not bridge.process.stdin.closed and bridge.process.poll() is None, "live helper before quit")
-                    owned.quit()
-                    bridge.wait_for_installer_exit(disconnected=True)
-                finally:
-                    bridge.close()
-                assert_executable_released(profile)
-                deny_replay(profile, setup, token, request, endpoint_present=False)
-                _no_existing_processes()
+                _interrupt_for_restart(owned, hidden_main, profile, setup, token, request)
 
             stage = "I607"
             require(today() == evidence.day, "restart crossed UTC day")
@@ -337,10 +349,10 @@ def run_installed_write(*, pw, installed_app, installed_bridge, db, tmp, fixture
                     validate_conflict_and_revoke(browser, main, page_named, evidence, call, setup, token)
 
                 stage = "I615"
-                owned.quit()
+                owned.interrupt()
                 deny_replay(profile, setup, token, request, endpoint_present=False)
                 _no_existing_processes()
-                assert_executable_released(profile)
+                _assert_released(profile)
                 evidence.unchanged_original()
                 require(evidence.backup() == snapshot[1] and evidence.access() == (False, None, False), "final isolated state")
         return True

@@ -248,6 +248,9 @@ class _Bridge:
 
     def initialize_and_read(self, note_uuid):
         self.initialize()
+        self.read_fixture(note_uuid)
+
+    def read_fixture(self, note_uuid):
         result = self.call("get_record", {"kind": "note", "uuid": note_uuid})
         record = result.get("structuredContent", {})
         _require(result.get("isError") is False and record.get("target", {}).get("uuid") == note_uuid,
@@ -312,43 +315,120 @@ def _ready_bridge(helper, endpoint, token, note_uuid):
 
 
 @contextlib.contextmanager
-def _seed_access(db, fixture):
-    token = secrets.token_hex(32)
-    with sqlite3.connect(db, timeout=5) as connection:
+def _access_connection(db, fixture, expected_db):
+    from windows_mcp_write_profile import checked_db
+
+    _require(checked_db(db, expected_db) == fixture.database_id, "I411")
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=5)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
         fixture.verify_profile(connection)
+        yield connection
+
+
+@contextlib.contextmanager
+def _seed_access(db, fixture, *, expected_db):
+    token = secrets.token_hex(32)
+    grant = (json.dumps(["notes"], separators=(",", ":")),
+             json.dumps([fixture.folder], separators=(",", ":")),
+             str(uuid.uuid4()), hashlib.sha256(token.encode("ascii")).digest())
+    with _access_connection(db, fixture, expected_db) as connection:
         _require(connection.execute("SELECT count(*) FROM agent_mcp_access").fetchone() == (0,), "I401")
         connection.execute(
             "INSERT INTO agent_mcp_access(singleton,enabled,modules,note_folders,credential_id,secret_hash) "
             "VALUES(1,1,?,?,?,?)",
-            (json.dumps(["notes"], separators=(",", ":")),
-             json.dumps([fixture.folder], separators=(",", ":")),
-             str(uuid.uuid4()), hashlib.sha256(token.encode("ascii")).digest()),
+            grant,
         )
     try:
         yield token
     finally:
-        with sqlite3.connect(db, timeout=5) as connection:
-            fixture.verify_profile(connection)
-            connection.execute("DELETE FROM agent_mcp_access WHERE singleton=1")
+        with _access_connection(db, fixture, expected_db) as connection:
+            deleted = connection.execute(
+                "DELETE FROM agent_mcp_access WHERE singleton=1 AND enabled=1 AND modules=? "
+                "AND note_folders=? AND credential_id=? AND secret_hash=?",
+                grant,
+            )
+            _require(deleted.rowcount == 1, "I412")
 
 
-def _run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named):
-    source_exe, db, tmp = _guard(source_exe, db, tmp)
-    installer, staged_bridge = _artifacts()
-    install_dir = tmp / "nsis-current-user"
-    _require(not os.path.lexists(install_dir), "I402")
-    _nsis_command(installer, install_dir)  # Validate its raw /D tail before opening SQLite.
-    staged_hash = _sha256(staged_bridge)
-    endpoint = rf"\\.\pipe\keyboard-helper-mcp-{fixture.profile}"
+def _check_installed(install_dir, staged_hash, *, reinstalled=False):
+    from windows_mcp_write_profile import exact_path
 
-    with _seed_access(db, fixture) as token:
+    exact_path(install_dir, directory=True)
+    installed_app = _exact_executable(install_dir, APP_EXE)
+    installed_bridge = _exact_executable(install_dir, BRIDGE_EXE)
+    _require(installed_app == install_dir / APP_EXE and installed_bridge == install_dir / BRIDGE_EXE, "I413")
+    exact_path(installed_app)
+    exact_path(installed_bridge)
+    _assert_pe(installed_app, "I407" if reinstalled else "I403")
+    _assert_pe(installed_bridge, "I404")
+    _require(_sha256(installed_bridge) == staged_hash, "I408" if reinstalled else "I405")
+    return installed_app, installed_bridge
+
+
+def _live_bridge(bridge):
+    bridge.ping()
+    _require(bridge.process.poll() is None and bridge.process.stdin is not None
+             and not bridge.process.stdin.closed, "I406")
+
+
+def _assert_endpoint_unavailable(helper, endpoint, token):
+    argv, env = _bridge_launch(helper, endpoint, token, os.environ)
+    frame = json.dumps(_Bridge.initialize_frame()).encode("ascii") + b"\n"
+    process = subprocess.run(argv, cwd=helper.parent, env=env, input=frame, capture_output=True, timeout=12)
+    _require(bridge_denied_before_dispatch(process.returncode, process.stdout, process.stderr,
+                                          endpoint_present=False), "I414")
+
+
+def _run_tray_acceptance(*, pw, db, expected_db, tmp, fixture, app, page_named,
+                         installer, install_dir, staged_hash, endpoint):
+    from windows_mcp_tray import OwnedWindows, assert_executable_released, wait_for
+
+    def after_exit(token):
+        _, helper = _check_installed(install_dir, staged_hash)
+        assert_executable_released(helper)
+        _assert_endpoint_unavailable(helper, endpoint, token)
+        _no_existing_processes()
+
+    with _seed_access(db, fixture, expected_db=expected_db) as token:
         _run_installer(installer, install_dir)
-        installed_app = _exact_executable(install_dir, APP_EXE)
-        installed_bridge = _exact_executable(install_dir, BRIDGE_EXE)
-        _assert_pe(installed_app, "I403")
-        _assert_pe(installed_bridge, "I404")
-        _require(_sha256(installed_bridge) == staged_hash, "I405")
+        installed_app, installed_bridge = _check_installed(install_dir, staged_hash)
+        with app(pw, installed_app, tmp, "installed-tray-with-access", expose_process=True) as (browser, proc):
+            page_named(browser, "index.html")
+            owned = OwnedWindows(proc, installed_app, tmp)
+            bridge = _ready_bridge(installed_bridge, endpoint, token, fixture.note)
+            try:
+                _check_installed(install_dir, staged_hash)
+                hwnd = owned.hide_main()
+                bridge.read_fixture(fixture.note)
+                _live_bridge(bridge)
+                _require(not owned.main_visible(hwnd), "I415")
+                owned.tray("Открыть")
+                wait_for(lambda: owned.main_visible(hwnd), "same main window shown by tray")
+                bridge.read_fixture(fixture.note)
+                _live_bridge(bridge)
+                _require(owned.main_visible(hwnd), "I416")
+                owned.quit()
+                bridge.wait_for_installer_exit(disconnected=True)
+            finally:
+                bridge.close()
+        after_exit(token)
 
+    installed_app, installed_bridge = _check_installed(install_dir, staged_hash)
+    with app(pw, installed_app, tmp, "installed-tray-without-access", expose_process=True) as (browser, proc):
+        page_named(browser, "index.html")
+        owned = OwnedWindows(proc, installed_app, tmp)
+        _assert_endpoint_unavailable(installed_bridge, endpoint, token)
+        owned.hide_main()
+        owned.quit()
+    after_exit(token)
+    return True
+
+
+def _run_mcp_acceptance(*, pw, db, expected_db, tmp, fixture, app, page_named,
+                        installer, install_dir, staged_hash, endpoint):
+    with _seed_access(db, fixture, expected_db=expected_db) as token:
+        _run_installer(installer, install_dir)
+        installed_app, installed_bridge = _check_installed(install_dir, staged_hash)
         # Make a same-version reinstall observably replace the helper, even if
         # its bytes are identical. An old timestamp also avoids if-newer skips.
         replacement_stamp = 946684800
@@ -361,18 +441,13 @@ def _run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named
             try:
                 # This is the last operation before the installer starts: it
                 # proves stdin and the authenticated app pipe are both live.
-                bridge.ping()
-                _require(bridge.process.poll() is None and bridge.process.stdin is not None
-                         and not bridge.process.stdin.closed, "I406")
+                _live_bridge(bridge)
                 _run_installer(installer, install_dir)
                 bridge.wait_for_installer_exit()
             finally:
                 bridge.close()
 
-        installed_app = _exact_executable(install_dir, APP_EXE)
-        installed_bridge = _exact_executable(install_dir, BRIDGE_EXE)
-        _assert_pe(installed_app, "I407")
-        _require(_sha256(installed_bridge) == staged_hash, "I408")
+        installed_app, installed_bridge = _check_installed(install_dir, staged_hash, reinstalled=True)
         _require(installed_bridge.stat().st_mtime_ns != before_reinstall_mtime, "I409")
 
         with app(pw, installed_app, tmp, "reinstalled-mcp-webview") as browser:
@@ -383,22 +458,36 @@ def _run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named
             finally:
                 bridge.close()
 
-    print("PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.")
     from windows_mcp_settings_smoke import run_settings_acceptance
     return run_settings_acceptance(pw=pw, installed_app=installed_app, installed_bridge=installed_bridge,
                                    db=db, tmp=tmp, fixture=fixture, app=app, page_named=page_named,
                                    staged_hash=staged_hash)
 
 
-def run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named):
-    """Install, exercise and reinstall the real bundle on the guarded QA VM."""
+def run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named, suite):
+    """Run exactly one acceptance lane on the guarded QA VM."""
     try:
-        return _run_install_acceptance(
-            pw=pw, source_exe=source_exe, db=db, tmp=tmp, fixture=fixture,
-            app=app, page_named=page_named,
+        from windows_conflict_smoke import windows_roots
+
+        _require(suite in ("mcp", "tray"), "I100")
+        roaming, _, _ = windows_roots()
+        expected_db = roaming / "keyboard-helper/keyboard_helper.db"
+        _require(db == expected_db, "I411")  # Check the supplied path before resolving it.
+        _, db, tmp = _guard(source_exe, db, tmp)
+        installer, staged_bridge = _artifacts()
+        install_dir = tmp / "nsis-current-user"
+        _require(not os.path.lexists(install_dir), "I402")
+        _nsis_command(installer, install_dir)  # Validate its raw /D tail before opening SQLite.
+        staged_hash = _sha256(staged_bridge)
+        endpoint = rf"\\.\pipe\keyboard-helper-mcp-{fixture.profile}"
+        run = _run_mcp_acceptance if suite == "mcp" else _run_tray_acceptance
+        return run(
+            pw=pw, db=db, expected_db=expected_db, tmp=tmp, fixture=fixture, app=app, page_named=page_named,
+            installer=installer, install_dir=install_dir, staged_hash=staged_hash, endpoint=endpoint,
         )
     except RuntimeError as exc:
-        if re.fullmatch(r"Windows installer acceptance failed at fixture I\d{3}", str(exc)):
+        if (type(exc) is RuntimeError and len(exc.args) == 1 and type(exc.args[0]) is str
+                and re.fullmatch(r"Windows installer acceptance failed at fixture I[0-9]{3}", exc.args[0])):
             raise
         raise RuntimeError("Windows installer acceptance failed at fixture I499") from None
     except Exception:
@@ -446,6 +535,8 @@ class PortableContractTests(unittest.TestCase):
                 _exact_executable(root, "keyboard-helper.exe")
 
     def test_seeded_access_is_hashed_and_removed(self):
+        from windows_mcp_write_profile import checked_db
+
         class Fixture:
             profile = "12345678-1234-1234-1234-123456789abc"
             folder = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -459,21 +550,23 @@ class PortableContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as raw:
             db = Path(raw) / "fixture.db"
-            with sqlite3.connect(db) as connection:
+            with contextlib.closing(sqlite3.connect(db)) as connection, connection:
                 connection.executescript("""
                     CREATE TABLE agent_local_profile(singleton INTEGER PRIMARY KEY, profile_uuid TEXT);
                     INSERT INTO agent_local_profile VALUES(1,'12345678-1234-1234-1234-123456789abc');
                     CREATE TABLE agent_mcp_access(singleton INTEGER PRIMARY KEY, enabled INTEGER,
                         modules TEXT, note_folders TEXT, credential_id TEXT, secret_hash BLOB);
                 """)
-            with _seed_access(db, Fixture()) as token:
-                with sqlite3.connect(db) as connection:
+            fixture = Fixture()
+            fixture.database_id = checked_db(db, db)
+            with _seed_access(db, fixture, expected_db=db) as token:
+                with contextlib.closing(sqlite3.connect(db)) as connection:
                     row = connection.execute(
                         "SELECT enabled,modules,note_folders,length(secret_hash) FROM agent_mcp_access"
                     ).fetchone()
                 self.assertEqual(row, (1, '["notes"]', '["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]', 32))
                 self.assertEqual(len(token), 64)
-            with sqlite3.connect(db) as connection:
+            with contextlib.closing(sqlite3.connect(db)) as connection:
                 self.assertEqual(connection.execute("SELECT count(*) FROM agent_mcp_access").fetchone(), (0,))
 
 

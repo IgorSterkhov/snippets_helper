@@ -120,6 +120,7 @@ class OwnedWindows:
         self.menu_id = bind(user, "GetMenuItemID", W.UINT, W.HMENU, ctypes.c_int)
         self.image = bind(kernel, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD,
                           W.LPWSTR, ctypes.POINTER(W.DWORD))
+        self.terminate_process = bind(kernel, "TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
         self.open_process = bind(kernel, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
         self.wait_handle = bind(kernel, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
         self.close_handle = bind(kernel, "CloseHandle", W.BOOL, W.HANDLE)
@@ -218,6 +219,20 @@ class OwnedWindows:
         self.send(hwnd, self.title, name, 0x0010)  # WM_CLOSE, overridden to hide in the product
         wait_for(lambda: self.find(self.title, name) == hwnd and not self.visible(hwnd), "main window hidden")
         return hwnd
+
+    def main_visible(self, hwnd):
+        require(self.find(self.title, "Keyboard Helper") == hwnd and self.thread(hwnd),
+                "original main window ownership")
+        return bool(self.visible(hwnd))
+
+    def interrupt(self):
+        # A concurrent exit must not count as a successful interruption.
+        # Unlike Popen.terminate(), check the native call and require our
+        # distinct exit code on this original handle; never reopen by PID.
+        status = 0x4B48
+        self.alive()
+        require(self.terminate_process(int(self.proc._handle), status), "interrupt owned app")
+        require(self.proc.wait(timeout=15) == status, "owned app interruption status")
 
     def probe_rect(self, owner, thread, sample_until, *, terminal):
         if self.shell_rect is None or time.monotonic() >= sample_until:
@@ -586,13 +601,16 @@ exit 10
         require(self.proc.wait(timeout=15) == 0, "graceful exit code")
 
 
-def assert_executable_released(profile):
+def assert_executable_released(helper):
     # An executable mapped by a surviving helper cannot be opened for writing.
     # OPEN_EXISTING does not truncate or write any bytes.
-    roaming, _, runner = windows_roots()
-    require(roaming == profile.roaming and runner == profile.runner_temp, "released helper provenance")
-    profile.check_paths(profile.db, profile.helper)
-    helper = profile.helper
+    _, _, runner = windows_roots()
+    install = helper.parent
+    tmp = install.parent
+    require(tmp.parent == runner and tmp.name.startswith("desktop-qa-")
+            and install.name == "nsis-current-user" and helper.name == "keyboard-helper-mcp.exe",
+            "released helper provenance")
+    exact_path(helper)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     open_file = kernel.CreateFileW
     open_file.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID, W.DWORD, W.DWORD, W.HANDLE]

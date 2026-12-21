@@ -154,7 +154,6 @@ def run_settings_acceptance(*, pw, installed_app, installed_bridge, db, tmp, fix
         # Playwright details and Codex output may include field contents. Never
         # emit them, even in this synthetic fixture.
         raise RuntimeError("Windows installer acceptance failed at fixture " + stage) from None
-    print("PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.")
     if staged_hash is not None:
         from windows_mcp_installed_write import run_installed_write
 

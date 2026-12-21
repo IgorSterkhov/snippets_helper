@@ -347,16 +347,21 @@ def open_inspector(browser):
     return view
 
 
-def main(require_installer=False):
+def main(require_installer=False, installed_suite=None):
+    installer_env = ("WINDOWS_MCP_NSIS_INSTALLER", "WINDOWS_MCP_STAGED_BRIDGE")
+    require((require_installer and installed_suite in ("mcp", "tray")
+             and all(os.environ.get(key) for key in installer_env))
+            or (not require_installer and installed_suite is None
+                and not any(key in os.environ for key in installer_env)),
+            "Windows installer acceptance failed at fixture I100")
     exe, db = windows_paths()  # Before imports, starting a process, or opening any DB.
+    if installed_suite is not None:
+        from windows_mcp_install_smoke import _artifacts, run_install_acceptance
+        _artifacts()  # Missing or invalid artifacts must not launch even the setup app.
     from windows_mcp_experiment import capture_startup_defaults
     from windows_mcp_write_profile import checked_db
 
     roaming, _, runner_temp = windows_roots()
-    installer_env = ("WINDOWS_MCP_NSIS_INSTALLER", "WINDOWS_MCP_STAGED_BRIDGE")
-    installing = all(os.environ.get(k) for k in installer_env)
-    require(not (require_installer or any(os.environ.get(k) for k in installer_env)) or installing,
-            "Missing required installer or staged helper")
     from playwright.sync_api import sync_playwright
     fixture = Fixture()
     # The hosted VM is discarded after this job; WebView2 children can briefly
@@ -379,49 +384,60 @@ def main(require_installer=False):
             fixture.startup_defaults = capture_startup_defaults(c)
             fixture.seed(c, url, ca)
             fixture.verify_profile(c)
-        if installing:
-            from windows_mcp_install_smoke import run_install_acceptance
+        if installed_suite is not None:
             require(run_install_acceptance(pw=pw, source_exe=exe, db=db, tmp=tmp,
-                                           fixture=fixture, app=launch, page_named=page_named) is True,
-                    "Installed write acceptance did not complete")
-        require(fixture.mcp_sync is None, "MCP sync mode must be closed before conflict QA")
-        with launch(pw, exe, tmp, "accept-webview") as browser:
-            view = open_inspector(browser)
-            view.locator("[data-fetch-live]").click()
-            view.get_by_text(SERVER, exact=True).wait_for()
-            with contextlib.closing(connection()) as c, c:
-                fixture.verify_profile(c)
-                require(c.execute("UPDATE notes SET content=? WHERE uuid=? AND content=?", (EDIT, fixture.note, BEFORE)).rowcount == 1, "Missing QA note")
-            view.locator("[data-accept]").click()
-            view.locator("[data-confirm]").click()
-            view.get_by_text("The versions changed.", exact=False).wait_for()
-            with contextlib.closing(connection()) as c:
-                fixture.verify_stale_rejection(c)
-            view.locator("[data-fetch-live]").click()
-            view.get_by_text(EDIT, exact=True).wait_for()
-            view.locator("[data-accept]").click()
-            view.locator("[data-confirm]").click()
-            view.locator("[data-restore]").wait_for()
-        with contextlib.closing(connection()) as c:
-            fixture.verify_profile(c)
-        with launch(pw, exe, tmp, "restore-webview") as browser:
-            view = open_inspector(browser)
-            view.locator("[data-restore]").click()
-            view.locator("[data-confirm]").click()
-            view.get_by_text("Separate copy created.", exact=False).wait_for()
-            require(view.locator("[data-restore]").count() == 0, "Restore is still offered after success")
-        with contextlib.closing(connection()) as c:
-            fixture.verify_profile(c)
-            require(c.execute("SELECT content FROM notes WHERE uuid=?", (fixture.note,)).fetchall() == [(SERVER,)], "Original changed")
-            rows = c.execute("""SELECT n.uuid,n.content FROM notes n JOIN sync_resolution_archives a ON a.restored_uuid=n.uuid
-                               JOIN sync_comparisons h ON h.id=a.comparison_id WHERE h.record_uuid=?""", (fixture.note,)).fetchall()
-            require(len(rows) == 1 and rows[0][0] != fixture.note and rows[0][1] == EDIT, "Recovery copy mismatch")
-            require(c.execute("SELECT count(*) FROM notes WHERE content=?", (EDIT,)).fetchone() == (1,), "Duplicate recovery copy")
-        require(not fixture.sent_original, "A local edit of the original was offered for upload")
+                                           fixture=fixture, app=launch, page_named=page_named,
+                                           suite=installed_suite) is True,
+                    "Windows installer acceptance failed at fixture I498")
+        if installed_suite != "tray":
+            _run_webview_recovery(pw, exe, tmp, fixture, launch, connection)
+    require(not fixture.sent_original, "A local edit of the original was offered for upload")
     fixture.no_publication_attempts()  # Both listeners and all app processes have stopped.
+    if installed_suite == "tray":
+        print("PASS: installed tray opened the main window and exited gracefully with and without access.")
+        return
+    if installed_suite == "mcp":
+        print("PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.")
+        print("PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.")
     print("PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.")
-    if installing:
+    if installed_suite == "mcp":
         print("PASS: installed MCP trusted writes and recovery")
+
+
+def _run_webview_recovery(pw, exe, tmp, fixture, launch, connection):
+    require(fixture.mcp_sync is None, "MCP sync mode must be closed before conflict QA")
+    with launch(pw, exe, tmp, "accept-webview") as browser:
+        view = open_inspector(browser)
+        view.locator("[data-fetch-live]").click()
+        view.get_by_text(SERVER, exact=True).wait_for()
+        with contextlib.closing(connection()) as c, c:
+            fixture.verify_profile(c)
+            require(c.execute("UPDATE notes SET content=? WHERE uuid=? AND content=?", (EDIT, fixture.note, BEFORE)).rowcount == 1, "Missing QA note")
+        view.locator("[data-accept]").click()
+        view.locator("[data-confirm]").click()
+        view.get_by_text("The versions changed.", exact=False).wait_for()
+        with contextlib.closing(connection()) as c:
+            fixture.verify_stale_rejection(c)
+        view.locator("[data-fetch-live]").click()
+        view.get_by_text(EDIT, exact=True).wait_for()
+        view.locator("[data-accept]").click()
+        view.locator("[data-confirm]").click()
+        view.locator("[data-restore]").wait_for()
+    with contextlib.closing(connection()) as c:
+        fixture.verify_profile(c)
+    with launch(pw, exe, tmp, "restore-webview") as browser:
+        view = open_inspector(browser)
+        view.locator("[data-restore]").click()
+        view.locator("[data-confirm]").click()
+        view.get_by_text("Separate copy created.", exact=False).wait_for()
+        require(view.locator("[data-restore]").count() == 0, "Restore is still offered after success")
+    with contextlib.closing(connection()) as c:
+        fixture.verify_profile(c)
+        require(c.execute("SELECT content FROM notes WHERE uuid=?", (fixture.note,)).fetchall() == [(SERVER,)], "Original changed")
+        rows = c.execute("""SELECT n.uuid,n.content FROM notes n JOIN sync_resolution_archives a ON a.restored_uuid=n.uuid
+                           JOIN sync_comparisons h ON h.id=a.comparison_id WHERE h.record_uuid=?""", (fixture.note,)).fetchall()
+        require(len(rows) == 1 and rows[0][0] != fixture.note and rows[0][1] == EDIT, "Recovery copy mismatch")
+        require(c.execute("SELECT count(*) FROM notes WHERE content=?", (EDIT,)).fetchone() == (1,), "Duplicate recovery copy")
 
 
 def failure_locations(exc):
@@ -463,12 +479,22 @@ def failure_locations(exc):
     return frames
 
 
-if __name__ == "__main__":
+def cli(argv=None):
     import argparse
-    parser = argparse.ArgumentParser()
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, _message):
+            # argparse's default error may echo arbitrary command-line text.
+            raise RuntimeError("Windows installer acceptance failed at fixture I100")
+
+    parser = Parser(allow_abbrev=False)
     parser.add_argument("--require-installer", action="store_true")
+    parser.add_argument("--installed-suite", action="append", choices=("mcp", "tray"), metavar="mcp|tray")
     try:
-        main(parser.parse_args().require_installer)
+        args = parser.parse_args() if argv is None else parser.parse_args(argv)
+        require(args.installed_suite is None or len(args.installed_suite) == 1,
+                "Windows installer acceptance failed at fixture I100")
+        main(args.require_installer, installed_suite=args.installed_suite[0] if args.installed_suite else None)
     except Exception as exc:
         # Public check annotation: only source line numbers, never exception
         # text, process arguments, test note bodies or session credentials.
@@ -494,3 +520,7 @@ if __name__ == "__main__":
                 elif message == "Unexpected desktop publication attempt":
                     print("::error::Unexpected desktop publication attempt", flush=True)
         raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    cli()
