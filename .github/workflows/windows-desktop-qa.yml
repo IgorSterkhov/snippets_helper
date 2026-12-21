@@ -196,34 +196,18 @@ jobs:
             test_windows_mcp_installed_write.FailureAnnotationTest.test_bounds_traceback_walk_before_an_allowlisted_deep_frame `
             test_windows_mcp_installed_write.FailureAnnotationTest.test_bounds_exception_chain_and_reports_cyclic_shared_frames_once `
             test_windows_mcp_installed_write.FailureAnnotationTest.test_only_plain_exact_public_failure_markers_are_emitted `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_tray_popup_timeout_has_distinct_redacted_native_gate_locations `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_waits_briefly_for_late_owned_tray_icon_before_single_post `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_unavailable_icon_diagnostic_still_allows_delayed_real_popup `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_rejects_changed_owner_thread_or_popup_before_post `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_rejects_owner_change_while_waiting_for_popup `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_hung_shell_probe_cannot_block_post_or_timeout_report `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_completed_preflight_probe_does_not_supply_stale_timeout_evidence `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_incomplete_thread_enumeration_after_cancel_does_not_prove_dismissal `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_preflight_reply_arriving_during_terminal_probe_is_not_timeout_evidence `
+            test_windows_mcp_installed_write.TrayReadinessTest.test_popup_first_observed_after_deadline_is_not_acted_on `
             test_windows_mcp_installed_write.PublicationProxyTest.test_local_deny_proxy_observes_telegraph_and_never_tunnels
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.installer.outcome == 'success' && steps.isolation_guard.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          python -m pip install --disable-pip-version-check playwright==1.56.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $lines = @(python desktop-rust/scripts/windows_conflict_smoke.py --require-installer)
-          $result = $LASTEXITCODE
-          $markers = @(
-            'PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.',
-            'PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.',
-            'PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.',
-            'PASS: installed MCP trusted writes and recovery'
-          )
-          $location = '(?:gui|install|write|ui|tray):[1-9][0-9]{0,9}'
-          $diagnostic = '\A::error::(?:Windows fixture failed at ' + $location + '(?: -> ' + $location + '){0,23}' +
-            '|Windows installer acceptance failed at fixture I[0-9]{3}' +
-            '|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)\z'
-          $lines | Where-Object { $_ -cin $markers -or $_ -cmatch $diagnostic } | Write-Output
-          if ($result -ne 0) { exit $result }
-          foreach ($marker in $markers) {
-            if (@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1) {
-              Write-Output '::error::A required installed QA marker is missing or duplicated'
-              exit 1
-            }
-          }
       - name: Prepare exactly two disposable WSL2 test executables
         id: wslpair
         if: ${{ success() && github.event_name == 'push' && contains(github.event.head_commit.message, '[wsl2-qa]') }}
@@ -258,3 +242,29 @@ jobs:
             ${{ runner.temp }}/wsl2-fixture-pair/mcp-runtime-test.exe
           if-no-files-found: error
           retention-days: 1
+      - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.installer.outcome == 'success' && steps.isolation_guard.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.56.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lines = @(python desktop-rust/scripts/windows_conflict_smoke.py --require-installer)
+          $result = $LASTEXITCODE
+          $markers = @(
+            'PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.',
+            'PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.',
+            'PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.',
+            'PASS: installed MCP trusted writes and recovery'
+          )
+          $location = '(?:gui|install|write|ui|tray):[1-9][0-9]{0,9}'
+          $diagnostic = '\A::error::(?:Windows fixture failed at ' + $location + '(?: -> ' + $location + '){0,23}' +
+            '|Windows installer acceptance failed at fixture I[0-9]{3}' +
+            '|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)\z'
+          $lines | Where-Object { $_ -cin $markers -or $_ -cmatch $diagnostic } | Write-Output
+          if ($result -ne 0) { exit $result }
+          foreach ($marker in $markers) {
+            if (@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              Write-Output '::error::A required installed QA marker is missing or duplicated'
+              exit 1
+            }
+          }

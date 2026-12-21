@@ -3,6 +3,8 @@
 import ctypes
 from ctypes import wintypes as W
 from pathlib import Path
+from queue import Empty, Queue
+import threading
 import time
 
 from windows_conflict_smoke import windows_roots
@@ -13,6 +15,23 @@ class MENUINFO(ctypes.Structure):
     _fields_ = [("size", W.DWORD), ("rect", W.RECT), ("menu", W.HMENU), ("window", W.HWND), ("flags", W.DWORD)]
 
 
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int32) for name in ("left", "top", "right", "bottom")]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("data1", ctypes.c_uint32), ("data2", ctypes.c_uint16), ("data3", ctypes.c_uint16),
+                ("data4", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("hWnd", W.HWND), ("uID", ctypes.c_uint32), ("guidItem", GUID)]
+
+
 def wait_for(predicate, stage, *, seconds=15):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -21,6 +40,21 @@ def wait_for(predicate, stage, *, seconds=15):
             return value
         time.sleep(0.1)
     require(False, stage)
+
+
+def popup_timeout(state):
+    cursor, rect = state
+    # Keep these separate source locations for the CI redactor. Unavailable
+    # means only that this controller could not observe a prerequisite.
+    if cursor is None or rect is None:
+        require(False, "tray popup timeout: diagnostic unknown")
+    if not cursor and not rect:
+        require(False, "tray popup timeout: cursor and shell icon rect unavailable")
+    if not cursor:
+        require(False, "tray popup timeout: cursor unavailable")
+    if not rect:
+        require(False, "tray popup timeout: shell icon rect unavailable")
+    require(False, "tray popup timeout: both prerequisites available")
 
 
 class OwnedWindows:
@@ -54,6 +88,17 @@ class OwnedWindows:
         self.menu_id = bind(user, "GetMenuItemID", W.UINT, W.HMENU, ctypes.c_int)
         self.image = bind(kernel, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD,
                           W.LPWSTR, ctypes.POINTER(W.DWORD))
+        self.get_cursor_pos = self.shell_rect = self._rect_pending = None
+        try:
+            self.get_cursor_pos = bind(user, "GetCursorPos", W.BOOL, ctypes.POINTER(POINT))
+        except (AttributeError, OSError):
+            pass
+        try:
+            shell = ctypes.WinDLL("shell32", use_last_error=True)
+            self.shell_rect = bind(shell, "Shell_NotifyIconGetRect", ctypes.c_int32,
+                                   ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(RECT))
+        except (AttributeError, OSError):
+            pass
         self.alive()
 
     def alive(self):
@@ -75,26 +120,46 @@ class OwnedWindows:
         size = getter(hwnd, buf, len(buf))
         return buf.value if 0 < size < len(buf) - 1 else ""
 
-    def find(self, getter, name, *, thread=None):
+    def find(self, getter, name, *, thread=None, witness=None):
         self.alive()
         found = []
+        witnessed = False
+        lookup_error = None
 
         @self.callback
         def visit(hwnd, _):
-            owner = self.thread(hwnd)
-            if owner and (thread is None or owner == thread) and self.text(getter, hwnd) == name:
-                found.append(hwnd)
+            nonlocal witnessed, lookup_error
+            try:
+                owner = self.thread(hwnd)
+                require(thread is None or owner == thread, "thread window ownership changed")
+                if owner:
+                    identity = self.text(getter, hwnd)
+                    require(thread is None or identity, "thread window class unavailable")
+                    if (hwnd, identity) == witness:
+                        witnessed = True
+                    if identity == name:
+                        found.append(hwnd)
+            except Exception as error:
+                # Do not let ctypes consume/print a Python callback error.
+                lookup_error = error
+                return False
             return True
 
-        if thread is None:
-            require(self.enum(visit, 0), "enumerate app windows")
-        else:
-            self.enum_thread(thread, visit, 0)  # zero also means no windows
+        enumerated = self.enum(visit, 0) if thread is None else self.enum_thread(thread, visit, 0)
+        if lookup_error is not None:
+            raise lookup_error
+        require(enumerated, "enumerate app windows" if thread is None else "enumerate app thread windows")
+        if thread is not None:
+            # The known tray owner is a top-level window on this thread. An
+            # empty/failed enumeration cannot prove that the menu is absent.
+            require(witnessed, "tray owner missing from thread enumeration")
         require(len(found) <= 1, "ambiguous app window")
         return found[0] if found else None
 
     def send(self, hwnd, getter, name, message, wparam=0, lparam=0, *, thread=None):
-        require(self.find(getter, name, thread=thread) == hwnd and self.thread(hwnd), "window ownership changed")
+        require(self.find(getter, name) == hwnd, "window ownership changed")
+        current_thread = self.thread(hwnd)
+        require(current_thread and (thread is None or current_thread == thread), "window ownership changed")
         require(self.post(hwnd, message, wparam, lparam), "owned window message")
 
     def hide_main(self):
@@ -105,14 +170,113 @@ class OwnedWindows:
         wait_for(lambda: self.find(self.title, name) == hwnd and not self.visible(hwnd), "main window hidden")
         return hwnd
 
+    def probe_rect(self, owner, thread, seconds):
+        if self.shell_rect is None:
+            return None
+        if self._rect_pending is not None:
+            probe_owner, probe_thread, replies = self._rect_pending
+            try:
+                # Discard completed observations from previous samples, not
+                # ownership errors from a still-current owner.
+                _, error = replies.get_nowait()
+            except Empty:
+                # Do not let a previous query that finishes during this
+                # sample masquerade as fresh evidence.
+                return None
+            else:
+                self._rect_pending = None
+                if error is not None and (probe_owner, probe_thread) == (owner, thread):
+                    raise error
+        if self._rect_pending is None:
+            replies = Queue(maxsize=1)
+
+            def read_rect():
+                try:
+                    require(self.thread(owner) == thread, "tray ownership changed during shell diagnostic")
+                except Exception as error:
+                    replies.put((None, error))
+                    return
+                # tray-icon 0.21.3: the one TrayIconBuilder::new takes counter
+                # 1; the Windows icon takes 2. This ID is diagnostic only.
+                try:
+                    identifier = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), owner, 2)
+                    available = self.shell_rect(ctypes.byref(identifier), ctypes.byref(RECT())) == 0  # S_OK
+                except Exception:
+                    available = None
+                replies.put((available, None))
+
+            # Explorer may not respond. Keep at most one read-only shell call
+            # outstanding, and never let it block dispatch or timeout reporting.
+            try:
+                threading.Thread(target=read_rect, daemon=True).start()
+            except (RuntimeError, OSError):
+                return None
+            self._rect_pending = owner, thread, replies
+        probe_owner, probe_thread, replies = self._rect_pending
+        try:
+            available, error = replies.get(timeout=seconds)
+        except Empty:
+            return None
+        self._rect_pending = None
+        if (probe_owner, probe_thread) != (owner, thread):
+            return None
+        if error is not None:
+            raise error
+        return available
+
+    def probe_popup_dependencies(self, owner, thread, seconds):
+        try:
+            # The input-desktop check applies to the calling thread.
+            cursor = bool(self.get_cursor_pos(ctypes.byref(POINT()))) if self.get_cursor_pos else None
+        except Exception:
+            cursor = None
+        return cursor, self.probe_rect(owner, thread, seconds)
+
     def tray(self, action):
         require(action in ("Открыть", "Выход"), "tray action")
         tray_class = "tray_icon_app"
         owner = wait_for(lambda: self.find(self.class_name, tray_class), "tray owner")
         thread = self.thread(owner)
-        require(thread and self.find(self.class_name, "#32768", thread=thread) is None, "tray menu initially closed")
-        self.send(owner, self.class_name, tray_class, 6002, 0, 0x0204)  # actual tray callback, WM_RBUTTONDOWN
-        popup = wait_for(lambda: self.find(self.class_name, "#32768", thread=thread), "tray popup")
+        require(thread, "tray owner thread")
+
+        def find_popup():
+            require(self.find(self.class_name, tray_class) == owner and self.thread(owner) == thread,
+                    "tray owner ownership changed")
+            return self.find(self.class_name, "#32768", thread=thread, witness=(owner, tray_class))
+
+        start = time.monotonic()
+        deadline = start + 15
+        ready_until = start + 1
+        while (remaining := ready_until - time.monotonic()) > 0:
+            require(find_popup() is None, "tray menu initially closed")
+            state = self.probe_popup_dependencies(owner, thread, min(0.05, remaining))
+            if False not in state:
+                break
+            remaining = ready_until - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
+        require(find_popup() is None, "tray menu initially closed")
+        # 6002 with WM_RBUTTONDOWN, as consumed by tray-icon 0.21.3. Local
+        # probes are advisory: still send once if either is negative or unknown.
+        self.send(owner, self.class_name, tray_class, 6002, 0, 0x0204, thread=thread)
+
+        timeout_state = None
+        popup = None
+        while time.monotonic() < deadline:
+            candidate = find_popup()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if candidate:
+                popup = candidate
+                break
+            if timeout_state is None and remaining <= 0.25:
+                timeout_state = self.probe_popup_dependencies(owner, thread, min(0.05, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
+        if popup is None:
+            popup_timeout(timeout_state or (None, None))
 
         def read_menu():
             info = MENUINFO(size=ctypes.sizeof(MENUINFO))
@@ -131,13 +295,11 @@ class OwnedWindows:
             return items
 
         items = wait_for(read_menu, "app tray menu")
-        require(self.find(self.class_name, "#32768", thread=thread) == popup
-                and self.find(self.class_name, tray_class) == owner and self.thread(owner) == thread,
-                "tray menu changed before cancel")
+        require(find_popup() == popup, "tray menu changed before cancel")
         result = W.WPARAM()
         require(self.send_timeout(owner, 0x001F, 0, 0, 0x0002, 1500, ctypes.byref(result)), "cancel owned menu")
-        wait_for(lambda: self.find(self.class_name, "#32768", thread=thread) is None, "tray popup dismissed")
-        self.send(owner, self.class_name, tray_class, 0x0111, items[action])  # observed menu's WM_COMMAND
+        wait_for(lambda: find_popup() is None, "tray popup dismissed")
+        self.send(owner, self.class_name, tray_class, 0x0111, items[action], thread=thread)  # observed WM_COMMAND
 
     def quit(self):
         self.tray("Выход")

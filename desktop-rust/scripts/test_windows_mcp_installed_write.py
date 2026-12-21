@@ -2,11 +2,14 @@
 
 import argparse
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
+import ctypes
 import http.client
 from io import StringIO
 import os
 from pathlib import Path
+from queue import Queue
 import runpy
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +19,116 @@ import windows_mcp_installed_ui as ui
 import windows_mcp_installed_write as write
 from windows_mcp_sync_peer import SyncMode
 import windows_mcp_tray as tray
+
+
+class TrayFixture:
+    """Fake native boundary, keeping the controller's enumeration and menu checks."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.controller = object.__new__(tray.OwnedWindows)
+        self.controller.proc = argparse.Namespace(pid=605)
+        self.owner, self.popup, self.thread = 601, 602, 603
+        self.owner_thread = self.thread
+        self.cursor = lambda: True
+        self.rect = lambda: 0
+        self.show_after = None
+        self.show_delay = 0.0
+        self.on_post = lambda: True
+        self.posts, self.cancels, self.probes = [], [], []
+        self.rect_inputs = []
+        self.cursor_sizes = []
+        controller = self.controller
+        controller.alive = lambda: None
+        controller.callback = lambda callback: callback
+        controller.enum = self.enum
+        controller.enum_thread = self.enum_thread
+        controller.pid = self.pid
+        controller.class_name = self.class_name
+        controller.get_cursor_pos = self.get_cursor_pos
+        controller.shell_rect = self.shell_rect
+        controller._rect_pending = None
+        controller.post = self.post
+        controller.send_timeout = self.cancel
+        controller.menu_info = self.menu
+        controller.menu_count = lambda menu: 2 if menu == 604 else -1
+        controller.menu_text = self.menu_text
+        controller.menu_id = lambda menu, index: (37001, 47001)[index] if menu == 604 else -1
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def enum(self, callback, context):
+        return callback(self.owner, context) if self.owner else True
+
+    def enum_thread(self, thread, callback, context):
+        witnessed = self.owner and thread == self.owner_thread
+        if witnessed and not callback(self.owner, context):
+            return False
+        if self.show_after is not None and self.now >= self.show_after and thread == self.thread:
+            return callback(self.popup, context)
+        return bool(witnessed)
+
+    def pid(self, hwnd, process):
+        if hwnd == self.owner or hwnd == self.popup:
+            process._obj.value = 605
+            return self.owner_thread if hwnd == self.owner else self.thread
+        return 0
+
+    def class_name(self, hwnd, output, size):
+        output.value = "tray_icon_app" if hwnd == self.owner else "#32768"
+        return len(output.value)
+
+    def get_cursor_pos(self, output):
+        self.probes.append("cursor")
+        self.cursor_sizes.append(ctypes.sizeof(output._obj))
+        return self.cursor()
+
+    def shell_rect(self, identifier, output):
+        self.probes.append("rect")
+        identity = identifier._obj
+        self.rect_inputs.append((identity.cbSize, identity.hWnd, identity.uID,
+                                 bytes(identity.guidItem), ctypes.sizeof(output._obj),
+                                 type(identity).hWnd.offset, type(identity).guidItem.offset))
+        return self.rect()
+
+    def post(self, hwnd, message, wparam, lparam):
+        self.posts.append((self.now, hwnd, message, wparam, lparam))
+        if (hwnd, message, wparam, lparam) == (self.owner, 6002, 0, 0x0204) and self.on_post():
+            self.show_after = self.now + self.show_delay
+        return True
+
+    def menu(self, hwnd, kind, item, output):
+        if (hwnd, kind, item) != (self.popup, -4, 0) or self.show_after is None:
+            return False
+        output._obj.menu = 604
+        return True
+
+    def menu_text(self, menu, index, buf, size, flags):
+        if menu != 604 or flags != 0x400:
+            return 0
+        buf.value = ("Открыть", "Выход")[index]
+        return len(buf.value)
+
+    def cancel(self, hwnd, message, wparam, lparam, flags, timeout, output):
+        self.cancels.append((hwnd, message, wparam, lparam))
+        if hwnd != self.owner or message != 0x001F:
+            return False
+        self.show_after = None
+        return True
+
+
+class InlineProbeThread:
+    """Make native probe completion deterministic; the hung-probe case uses a real thread."""
+
+    def __init__(self, *, target, daemon):
+        self.target = target
+
+    def start(self):
+        self.target()
 
 
 class FailureAnnotationTest(unittest.TestCase):
@@ -190,6 +303,266 @@ class FailureAnnotationTest(unittest.TestCase):
                 return next(replies, "")
 
         verify(MisleadingError(), [])
+
+    def test_tray_popup_timeout_has_distinct_redacted_native_gate_locations(self):
+        def fail_probe():
+            raise OSError(self.marker)
+
+        outcomes = (
+            (lambda: False, lambda: 0),
+            (lambda: True, lambda: -2147467259),  # E_FAIL, not S_OK
+            (lambda: False, lambda: -2147467259),
+            (lambda: True, lambda: 0),
+            (fail_probe, lambda: 0),
+        )
+        terminal_locations = set()
+        for cursor, rect in outcomes:
+            fixture = TrayFixture()
+            fixture.cursor, fixture.rect = cursor, rect
+            fixture.on_post = lambda: False
+
+            def fail():
+                try:
+                    write.read_record(lambda *_: fixture.controller.tray("Открыть"), "note", "synthetic")
+                except RuntimeError:
+                    raise RuntimeError("Windows installer acceptance failed at fixture I605") from None
+
+            with (patch.object(tray, "time", fixture),
+                  patch.object(threading, "Thread", InlineProbeThread)):
+                locations, other = self.cli_failure(fail)
+            self.assertEqual(other, ["::error::Windows installer acceptance failed at fixture I605"])
+            self.assertEqual([entry.split(":")[0] for entry in locations[:2]], ["gui", "write"])
+            self.assertTrue(locations[-1].startswith("tray:"))
+            terminal_locations.add(locations[-1])
+            self.assertAlmostEqual(fixture.now, 15.0)
+            self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+            self.assertEqual(fixture.cancels, [])
+        self.assertEqual(len(terminal_locations), len(outcomes))
+
+
+class TrayReadinessTest(unittest.TestCase):
+    def assert_opened(self, fixture):
+        self.assertEqual([post[1:] for post in fixture.posts],
+                         [(601, 6002, 0, 0x0204), (601, 0x0111, 37001, 0)])
+        self.assertEqual(fixture.cancels, [(601, 0x001F, 0, 0)])
+
+    def test_waits_briefly_for_late_owned_tray_icon_before_single_post(self):
+        fixture = TrayFixture()
+        fixture.rect = lambda: 0 if fixture.now >= 0.2 else -2147467259
+        fixture.on_post = lambda: fixture.now >= 0.2
+        with (patch.object(tray, "time", fixture),
+              patch.object(threading, "Thread", InlineProbeThread)):
+            try:
+                fixture.controller.tray("Открыть")
+            except RuntimeError as err:
+                self.fail(f"the sole tray callback was sent before icon readiness: {err}")
+        self.assert_opened(fixture)
+        self.assertGreaterEqual(fixture.posts[0][0], 0.2)
+        self.assertLessEqual(fixture.posts[0][0], 1.0)
+        self.assertEqual(set(fixture.cursor_sizes), {8})
+        size, hwnd_offset, guid_offset = (40, 8, 20) if ctypes.sizeof(ctypes.c_void_p) == 8 else (28, 4, 12)
+        self.assertEqual(set(fixture.rect_inputs), {(size, 601, 2, bytes(16), 16, hwnd_offset, guid_offset)})
+
+    def test_unavailable_icon_diagnostic_still_allows_delayed_real_popup(self):
+        fixture = TrayFixture()
+        fixture.rect = lambda: 1  # S_FALSE must not be mistaken for S_OK.
+        fixture.show_delay = 13.5
+        with (patch.object(tray, "time", fixture),
+              patch.object(threading, "Thread", InlineProbeThread)):
+            fixture.controller.tray("Открыть")
+        self.assert_opened(fixture)
+        self.assertIn("rect", fixture.probes)
+        self.assertGreater(fixture.posts[0][0], 0)
+        self.assertLessEqual(fixture.posts[0][0], 1.0)
+        self.assertLessEqual(fixture.now, 15.0)
+
+    def test_rejects_changed_owner_thread_or_popup_before_post(self):
+        for attribute, changed in (("owner", 606), ("owner_thread", 607), ("show_after", 0.0), ("enum", None)):
+            with self.subTest(attribute=attribute):
+                fixture = TrayFixture()
+
+                def change():
+                    if attribute == "enum":
+                        fixture.controller.enum = lambda *_: False
+                    else:
+                        setattr(fixture, attribute, changed)
+                    return -2147467259
+
+                fixture.rect = change
+                with (patch.object(tray, "time", fixture),
+                      patch.object(threading, "Thread", InlineProbeThread)):
+                    with self.assertRaisesRegex(RuntimeError, r"ownership changed|menu initially closed|enumerate app windows"):
+                        fixture.controller.tray("Открыть")
+                self.assertEqual(fixture.posts, [])
+                self.assertEqual(fixture.cancels, [])
+
+    def test_rejects_owner_change_while_waiting_for_popup(self):
+        fixture = TrayFixture()
+
+        def change():
+            fixture.owner_thread = 607
+            return True
+
+        fixture.on_post = change
+        with (patch.object(tray, "time", fixture),
+              patch.object(threading, "Thread", InlineProbeThread)):
+            with self.assertRaisesRegex(RuntimeError, "ownership changed"):
+                fixture.controller.tray("Открыть")
+        self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+        self.assertEqual(fixture.cancels, [])
+
+    def test_hung_shell_probe_cannot_block_post_or_timeout_report(self):
+        fixture = TrayFixture()
+        fixture.on_post = lambda: False
+        entered, finished, release = threading.Event(), threading.Event(), threading.Event()
+
+        def hang():
+            entered.set()
+            try:
+                release.wait(timeout=3)
+                return 0
+            finally:
+                finished.set()
+
+        fixture.rect = hang
+        try:
+            with patch.object(tray, "time", fixture):
+                with self.assertRaisesRegex(RuntimeError, "diagnostic unknown"):
+                    fixture.controller.tray("Открыть")
+            self.assertTrue(entered.wait(timeout=2), "the synthetic diagnostic did not run")
+            self.assertFalse(finished.is_set(), "the controller waited for the hung diagnostic")
+            self.assertEqual(fixture.probes.count("rect"), 1)
+            self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+            self.assertAlmostEqual(fixture.now, 15.0)
+        finally:
+            release.set()
+            if "rect" in fixture.probes:
+                self.assertTrue(finished.wait(timeout=2), "the synthetic diagnostic failed to stop")
+
+    def test_completed_preflight_probe_does_not_supply_stale_timeout_evidence(self):
+        fixture = TrayFixture()
+        fixture.on_post = lambda: False
+        fixture.rect = lambda: 0 if fixture.now < 10 else -2147467259
+        delayed = []
+
+        class LateProbeThread(InlineProbeThread):
+            def start(self):
+                if fixture.now == 0:
+                    delayed.append(self.target)
+                else:
+                    super().start()
+
+        def sleep(seconds):
+            fixture.now += seconds
+            if fixture.now >= 2 and delayed:
+                delayed.pop()()
+
+        with (patch.object(tray, "time", fixture), patch.object(fixture, "sleep", sleep),
+              patch.object(threading, "Thread", LateProbeThread)):
+            with self.assertRaisesRegex(RuntimeError, r"timeout: shell icon rect unavailable"):
+                fixture.controller.tray("Открыть")
+        self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+
+    def test_incomplete_thread_enumeration_after_cancel_does_not_prove_dismissal(self):
+        for failure in ("failed", "empty", "unknown_owner", "unknown_class", "lookup_raised"):
+            with self.subTest(failure=failure):
+                fixture = TrayFixture()
+
+                def cancel(*args):
+                    shown = fixture.show_after
+                    accepted = fixture.cancel(*args)
+                    fixture.show_after = shown
+                    if failure in ("failed", "empty"):
+                        fixture.controller.enum_thread = lambda *_: failure == "empty"
+                    elif failure == "unknown_class":
+                        fixture.controller.class_name = (
+                            lambda hwnd, *args: 0 if hwnd == fixture.popup else fixture.class_name(hwnd, *args)
+                        )
+                    else:
+                        def pid(hwnd, process):
+                            if hwnd != fixture.popup:
+                                return fixture.pid(hwnd, process)
+                            if failure == "lookup_raised":
+                                raise OSError("synthetic lookup failure")
+                            return 0
+
+                        def native_enum(*args):
+                            try:
+                                return fixture.enum_thread(*args)
+                            except OSError:
+                                return True  # exceptions cannot propagate out of a native ctypes callback
+
+                        fixture.controller.pid = pid
+                        fixture.controller.enum_thread = native_enum
+                    return accepted
+
+                fixture.controller.send_timeout = cancel
+                with (patch.object(tray, "time", fixture),
+                      patch.object(threading, "Thread", InlineProbeThread)):
+                    error = OSError if failure == "lookup_raised" else RuntimeError
+                    reason = (r"enumerate app thread windows|missing from thread enumeration"
+                              r"|thread window ownership changed|thread window class unavailable|synthetic lookup failure")
+                    with self.assertRaisesRegex(error, reason):
+                        fixture.controller.tray("Открыть")
+                self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+                self.assertEqual(fixture.cancels, [(601, 0x001F, 0, 0)])
+
+    def test_preflight_reply_arriving_during_terminal_probe_is_not_timeout_evidence(self):
+        fixture = TrayFixture()
+        fixture.on_post = lambda: False
+        fixture.rect = lambda: 0 if fixture.now < 10 else -2147467259
+
+        class DelayedReplyQueue(Queue):
+            # Hold the first successful result as if Explorer were still in
+            # flight, then release it only during a terminal blocking wait.
+            def __init__(self, *, maxsize):
+                super().__init__(maxsize=maxsize)
+                self.delay = fixture.now == 0
+                self.held = None
+
+            def put(self, item, block=True, timeout=None):
+                if self.delay:
+                    self.held = item
+                else:
+                    super().put(item, block, timeout)
+
+            def get(self, block=True, timeout=None):
+                if block and self.delay and fixture.now > 14.7 and self.held is not None:
+                    self.delay = False
+                    super().put(self.held)
+                return super().get(block, timeout)
+
+        with (patch.object(tray, "time", fixture), patch.object(tray, "Queue", DelayedReplyQueue),
+              patch.object(threading, "Thread", InlineProbeThread)):
+            with self.assertRaisesRegex(RuntimeError, r"timeout: diagnostic unknown|timeout: shell icon rect unavailable"):
+                fixture.controller.tray("Открыть")
+        self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+        self.assertEqual(fixture.cancels, [])
+
+    def test_popup_first_observed_after_deadline_is_not_acted_on(self):
+        for slow_step in ("wake", "enumerate"):
+            with self.subTest(slow_step=slow_step):
+                fixture = TrayFixture()
+                fixture.show_delay = 15.1
+                normal_enum = fixture.enum_thread
+                normal_sleep = fixture.sleep
+
+                def sleep(seconds):
+                    normal_sleep(seconds + (0.7 if fixture.now >= 14.9 and slow_step == "wake" else 0))
+
+                def enum_thread(thread, callback, context):
+                    if slow_step == "enumerate" and 14.9 <= fixture.now < 15:
+                        normal_sleep(0.7)
+                    return normal_enum(thread, callback, context)
+
+                fixture.controller.enum_thread = enum_thread
+                with (patch.object(tray, "time", fixture), patch.object(fixture, "sleep", sleep),
+                      patch.object(threading, "Thread", InlineProbeThread)):
+                    with self.assertRaisesRegex(RuntimeError, "tray popup timeout"):
+                        fixture.controller.tray("Открыть")
+                self.assertGreater(fixture.now, 15.0)
+                self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+                self.assertEqual(fixture.cancels, [])
 
 
 class DeliveryEvidenceTest(unittest.TestCase):
