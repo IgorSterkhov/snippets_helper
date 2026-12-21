@@ -65,53 +65,66 @@ function Assert-QALocalDirectory([string] $Path) {
     }
 }
 
-$parent = $env:KH_WSL_QA_PARENT
-$id = $env:KH_WSL_QA_ROOT_ID
-$name = $env:KH_WSL_QA_DIRNAME
-if ($name -cne 'wsl2-fixture-pair' -and ($id -cnotmatch '^[a-f0-9]{32}$' -or $name -cne "kh-wsl-qa-$id")) {
-    throw 'Unexpected QA directory name'
-}
-$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-Assert-QALocalDirectory $parent
-$directory = [IO.Path]::Combine($parent, $name)
-if (Test-Path -LiteralPath $directory) { throw 'Refusing existing QA directory' }
-$inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-$acl = [Security.AccessControl.DirectorySecurity]::new()
-$acl.SetOwner($owner)
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($sid in @($owner, $system)) {
-    $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inherit, 'None', 'Allow')
-    $acl.AddAccessRule($rule)
-}
-# Use the .NET Framework overload that applies the ACL at creation, not a
-# permissive mkdir followed by Set-Acl. No parent permissions are changed.
-[void][IO.Directory]::CreateDirectory($directory, $acl)
-Assert-QALocalDirectory $directory
-$actualAcl = [IO.Directory]::GetAccessControl($directory)
-$sidType = [Security.Principal.SecurityIdentifier]
-$rules = @($actualAcl.GetAccessRules($true, $true, $sidType))
-if (-not $actualAcl.AreAccessRulesProtected -or $actualAcl.GetOwner($sidType) -ne $owner -or
-    $rules.Count -ne 2 -or @($rules.IdentityReference.Value | Sort-Object -Unique).Count -ne 2) {
-    throw 'QA directory is not owner/SYSTEM protected'
-}
-foreach ($rule in $rules) {
-    if ($rule.IsInherited -or ($rule.IdentityReference -ne $owner -and $rule.IdentityReference -ne $system) -or
-        $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne 'FullControl' -or
-        $rule.InheritanceFlags -ne $inherit -or $rule.PropagationFlags -ne 'None') {
-        throw 'Unexpected QA directory access rule'
+$phase = 'KH_WSL_DIRECTORY_PREFLIGHT'
+try {
+    $parent = $env:KH_WSL_QA_PARENT
+    $id = $env:KH_WSL_QA_ROOT_ID
+    $name = $env:KH_WSL_QA_DIRNAME
+    if ($name -cne 'wsl2-fixture-pair' -and ($id -cnotmatch '^[a-f0-9]{32}$' -or $name -cne "kh-wsl-qa-$id")) {
+        throw 'Unexpected QA directory name'
     }
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+
+    $phase = 'KH_WSL_DIRECTORY_ANCESTORS'
+    Assert-QALocalDirectory $parent
+
+    $phase = 'KH_WSL_DIRECTORY_CREATE'
+    $directory = [IO.Path]::Combine($parent, $name)
+    if (Test-Path -LiteralPath $directory) { throw 'Refusing existing QA directory' }
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($owner)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($owner, $system)) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inherit, 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    # Use the .NET Framework overload that applies the ACL at creation, not a
+    # permissive mkdir followed by Set-Acl. No parent permissions are changed.
+    [void][IO.Directory]::CreateDirectory($directory, $acl)
+
+    $phase = 'KH_WSL_DIRECTORY_VERIFY'
+    Assert-QALocalDirectory $directory
+    $actualAcl = [IO.Directory]::GetAccessControl($directory)
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $rules = @($actualAcl.GetAccessRules($true, $true, $sidType))
+    if (-not $actualAcl.AreAccessRulesProtected -or $actualAcl.GetOwner($sidType) -ne $owner -or
+        $rules.Count -ne 2 -or @($rules.IdentityReference.Value | Sort-Object -Unique).Count -ne 2) {
+        throw 'QA directory is not owner/SYSTEM protected'
+    }
+    foreach ($rule in $rules) {
+        if ($rule.IsInherited -or ($rule.IdentityReference -ne $owner -and $rule.IdentityReference -ne $system) -or
+            $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne 'FullControl' -or
+            $rule.InheritanceFlags -ne $inherit -or $rule.PropagationFlags -ne 'None') {
+            throw 'Unexpected QA directory access rule'
+        }
+    }
+    $phase = 'KH_WSL_DIRECTORY_PROOF'
+    if ($name -cne 'wsl2-fixture-pair') {
+        # The same bytes must be visible after WSL translation and inside Rust.
+        $marker = [IO.Path]::Combine($directory, '.kh-wsl-qa-root')
+        $stream = [IO.File]::Open($marker, 'CreateNew', 'Write', 'None')
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes($id)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        $markerAcl = [IO.File]::GetAccessControl($marker)
+        $markerAcl.SetOwner($owner)
+        [IO.File]::SetAccessControl($marker, $markerAcl)
+    }
+    [Console]::WriteLine('KH_WSL_PRIVATE_DIRECTORY_READY')
+} catch {
+    # The controller accepts an exact stage only on nonzero process exit.
+    try { [Console]::WriteLine($phase) } finally { exit 1 }
 }
-if ($name -cne 'wsl2-fixture-pair') {
-    # The same bytes must be visible after WSL translation and inside Rust.
-    $marker = [IO.Path]::Combine($directory, '.kh-wsl-qa-root')
-    $stream = [IO.File]::Open($marker, 'CreateNew', 'Write', 'None')
-    try {
-        $bytes = [Text.Encoding]::ASCII.GetBytes($id)
-        $stream.Write($bytes, 0, $bytes.Length)
-    } finally { $stream.Dispose() }
-    $markerAcl = [IO.File]::GetAccessControl($marker)
-    $markerAcl.SetOwner($owner)
-    [IO.File]::SetAccessControl($marker, $markerAcl)
-}
-[Console]::WriteLine('KH_WSL_PRIVATE_DIRECTORY_READY')

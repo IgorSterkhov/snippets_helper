@@ -215,23 +215,125 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $metadata = cargo test --locked --lib --no-run --message-format=json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tests = @($metadata | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and
-            $_.target.name -eq 'keyboard_helper' -and $_.target.kind -contains 'lib'
-          })
-          if ($tests.Count -ne 1) { throw 'Expected exactly one desktop library test executable' }
-          $testFile = Get-Item -LiteralPath $tests[0].executable -ErrorAction Stop
-          $bridge = Get-Item -LiteralPath 'binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe' -ErrorAction Stop
-          $debugRoot = (Resolve-Path -LiteralPath 'target/debug').Path
-          $relative = [IO.Path]::GetRelativePath($debugRoot,$testFile.FullName).Replace('\','/')
-          if ($relative -notmatch '^(deps/|build/keyboard-helper/[0-9a-f]+/out/)keyboard_helper-[0-9a-f]+\.exe$') { throw 'Unexpected test target' }
-          foreach ($item in @($testFile,$bridge)) {
-            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or $item.Length -gt 200MB) { throw 'Unexpected test binary' }
+          function Invoke-QANative([string]$program, [string[]]$arguments, [ref]$code, [bool]$keepStderr) {
+            # Use raw pipes. PowerShell's native adapter can deserialize
+            # CLIXML and send records to the host before text filtering.
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = (Get-Command -Name $program -CommandType Application -ErrorAction Stop).Path
+            $info.WorkingDirectory = $PWD.ProviderPath
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($argument in $arguments) { [void]$info.ArgumentList.Add($argument) }
+            $process = [Diagnostics.Process]::new()
+            $stdout = [IO.MemoryStream]::new()
+            $stderr = [IO.MemoryStream]::new()
+            try {
+              $process.StartInfo = $info
+              if (-not $process.Start()) { throw 'QA child did not start' }
+              $stderrTarget = if ($keepStderr) { $stderr } else { [IO.Stream]::Null }
+              $readOut = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
+              $readErr = $process.StandardError.BaseStream.CopyToAsync($stderrTarget)
+              $process.WaitForExit()
+              # Keep the actual exit code even if reading the output fails.
+              $code.Value = $process.ExitCode
+              [void]$readOut.GetAwaiter().GetResult()
+              [void]$readErr.GetAwaiter().GetResult()
+              [pscustomobject]@{ Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            } finally {
+              $process.Dispose()
+              $stdout.Dispose()
+              $stderr.Dispose()
+            }
           }
-          python -B ../scripts/check_wsl_fixture_pair.py $bridge.FullName $testFile.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $phase = 'cargo'
+          $detail = ''
+          $result = 1
+          try {
+            # Cargo's stdout is metadata, not public output. Never forward its stderr.
+            $cargo = Invoke-QANative 'cargo' @('test', '--locked', '--lib', '--no-run', '--message-format=json') ([ref]$result) $false
+            if ($result -ne 0) { throw 'Cargo failed' }
+            $phase = 'metadata'
+            $metadata = [Text.UTF8Encoding]::new($false, $true).GetString($cargo.Stdout) -split '\r?\n'
+            $tests = @($metadata | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and
+              $_.target.name -eq 'keyboard_helper' -and $_.target.kind -contains 'lib'
+            })
+            if ($tests.Count -ne 1) { throw 'Expected exactly one desktop library test executable' }
+
+            $phase = 'selected-files'
+            $detail = 'file-path-type'
+            $testFile = Get-Item -LiteralPath $tests[0].executable -ErrorAction Stop
+            $bridge = Get-Item -LiteralPath 'binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe' -ErrorAction Stop
+            $debugRoot = (Resolve-Path -LiteralPath 'target/debug').Path
+            $relative = [IO.Path]::GetRelativePath($debugRoot,$testFile.FullName).Replace('\','/')
+            if ($relative -notmatch '^(deps/|build/keyboard-helper/[0-9a-f]+/out/)keyboard_helper-[0-9a-f]+\.exe$') { throw 'Unexpected test target' }
+            foreach ($item in @($testFile,$bridge)) {
+              $detail = 'file-path-type'
+              if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected test binary' }
+              $detail = 'file-size'
+              if ($item.Length -le 0 -or $item.Length -gt 200MB) { throw 'Unexpected test binary' }
+            }
+            $detail = ''
+
+            $phase = 'controller-launch'
+            $captured = Invoke-QANative 'python' @('-B', '../scripts/check_wsl_fixture_pair.py', $bridge.FullName, $testFile.FullName) ([ref]$result) $true
+            $phase = 'controller-output'
+            $bytes = $captured.Stderr
+            if ($result -eq 0) { $bytes = $captured.Stdout }
+            # Compare complete LF/CRLF records byte-for-byte, with no BOM
+            # detection, normalization, or mixing of the two channels.
+            $records = [Text.Encoding]::Latin1.GetString($bytes) -split '\r?\n'
+            $lines = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            for ($i = 0; $i -lt $records.Count - 1; $i++) {
+              [void]$lines.Add($records[$i])
+            }
+            if ($result -eq 0) {
+              $pass = 'PASS: staged read and trusted-write fixtures verified before upload.'
+              if ($lines.Contains($pass)) { Write-Output $pass }
+              exit 0
+            }
+            # Output cannot authorize a probe or upload. On failure it can
+            # label only an exact known checkpoint, never supply public text.
+            $reported = $false
+            foreach ($checkpoint in @(
+              'runner', 'source-bridge', 'source-test', 'source-codex', 'pair-protect', 'pair-stage',
+              'workspace-protect', 'read-empty', 'read-check', 'write-empty', 'write-ready-only',
+              'write-extra', 'write-check', 'workspace-cleanup', 'pair-final'
+            )) {
+              if ($lines.Contains("KH_WSL_PAIR_PHASE $checkpoint")) {
+                Write-Output "::error::WSL pair failed at $checkpoint."
+                $reported = $true
+              }
+            }
+            if (-not $reported) {
+              Write-Output '::error::WSL pair failed at controller-output.'
+            } else {
+              foreach ($knownDetail in @(
+                'file-path-type', 'file-link-count', 'file-size', 'directory-preflight',
+                'directory-ancestors', 'directory-create', 'directory-verify', 'directory-proof'
+              )) {
+                if ($lines.Contains("KH_WSL_PAIR_DETAIL $knownDetail")) {
+                  Write-Output "::error::WSL pair detail: $knownDetail."
+                }
+              }
+            }
+            foreach ($marker in @(
+              'BLOCKED: staged WSL2 fixture isolation could not be established.',
+              'FAIL: could not verify the staged WSL2 read and trusted-write fixtures.'
+            )) {
+              if ($lines.Contains($marker)) { Write-Output $marker }
+            }
+            exit $result
+          } catch {
+            try {
+              Write-Output "::error::WSL pair failed at $phase."
+              if ($detail) { Write-Output "::error::WSL pair detail: $detail." }
+            } finally {
+              if ($result -eq 0) { exit 1 }
+              exit $result
+            }
+          }
       - name: Retain approved two-file WSL2 fixture for one day
         if: ${{ success() && steps.wslpair.outcome == 'success' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

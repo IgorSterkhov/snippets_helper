@@ -17,6 +17,21 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+class DirectoryError(WorkspaceError):
+    def __init__(self, detail: str):
+        super().__init__("could not verify a private directory on fixed local NTFS")
+        self.detail = detail
+
+
+DIRECTORY_FAILURES = {
+    b"KH_WSL_DIRECTORY_PREFLIGHT": "directory-preflight",
+    b"KH_WSL_DIRECTORY_ANCESTORS": "directory-ancestors",
+    b"KH_WSL_DIRECTORY_CREATE": "directory-create",
+    b"KH_WSL_DIRECTORY_VERIFY": "directory-verify",
+    b"KH_WSL_DIRECTORY_PROOF": "directory-proof",
+}
+
+
 ROOT_PROOF = ".kh-wsl-qa-root"
 PAIR_DIR = "wsl2-fixture-pair"
 PAIR_FILES = ("keyboard-helper-mcp.exe", "mcp-runtime-test.exe")
@@ -72,6 +87,11 @@ def windows_directory(parent: Path, name: str, challenge: str, *, wsl: bool) -> 
                              "-EncodedCommand", encoded], cwd="/tmp" if wsl else executable.parent,
                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
                             check=False)
+    if result.returncode != 0:
+        # A failed child can supply only an exact fixed stage, never its output.
+        marker = result.stdout.removesuffix(b"\n").removesuffix(b"\r")
+        if marker in DIRECTORY_FAILURES:
+            raise DirectoryError(DIRECTORY_FAILURES[marker])
     if (result.returncode != 0 or result.stdout.strip() != b"KH_WSL_PRIVATE_DIRECTORY_READY"
             or not plain_directory(path)):
         raise WorkspaceError("could not verify a private directory on fixed local NTFS")

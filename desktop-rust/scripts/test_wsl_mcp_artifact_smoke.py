@@ -1,6 +1,8 @@
 """Linux contract tests without Windows processes, a desktop install, or a Codex account."""
 
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import check_wsl_fixture_pair as pair
 import mcp_codex_smoke
 import wsl_mcp_artifact_smoke as driver
 import wsl_mcp_temp
@@ -479,6 +482,267 @@ class WorkspaceTests(unittest.TestCase):
                     marker = unknown / "keep"
                     marker.touch()
             self.assertTrue(marker.is_file())
+
+
+@unittest.skipUnless(sys.platform == "linux", "the controller tests use synthetic Windows metadata")
+class PairDiagnosticsTests(unittest.TestCase):
+    hostile = "private-path\n::error::unapproved diagnostic\nsecret=synthetic"
+    fail_marker = "FAIL: could not verify the staged WSL2 read and trusted-write fixtures."
+    blocked_marker = "BLOCKED: staged WSL2 fixture isolation could not be established."
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bridge, self.runtime = [self.root / name for name in (HELPER, RUNTIME)]
+        self.codex = (self.root / "desktop-qa-codex/node_modules/@openai/codex/vendor/"
+                      "x86_64-pc-windows-msvc/bin/codex.exe")
+        self.codex.parent.mkdir(parents=True)
+        self.bridge.write_bytes(b"synthetic bridge")
+        self.runtime.write_bytes(b"synthetic runtime")
+        self.codex.write_bytes(b"abc")
+        self.stage = self.root / wsl_mcp_temp.PAIR_DIR
+        self.workspace = None
+
+    def provision(self, parent, name, challenge, *, wsl):
+        self.assertFalse(wsl)
+        path = parent / name
+        path.mkdir()
+        if challenge:
+            self.workspace = path
+            (path / wsl_mcp_temp.ROOT_PROOF).write_text(challenge)
+        return path
+
+    def run_controller(self, *, probes=None, provision=None, broken_diagnostic=False, stat_overrides=None,
+                       published_codex=False):
+        fake_os = SimpleNamespace(name="nt", environ={"RUNNER_ENVIRONMENT": "github-hosted",
+                                                      "RUNNER_TEMP": str(self.root)})
+        lstat = Path.lstat
+
+        def windows_executable_stat(path, *args, **kwargs):
+            info = lstat(path, *args, **kwargs)
+            if path.suffix != ".exe":
+                return info
+            fields = {key: getattr(info, key) for key in ("st_mode", "st_nlink", "st_size",
+                                                         "st_ino", "st_dev", "st_mtime_ns")}
+            fields.update(st_file_attributes=0)
+            fields.update((stat_overrides or {}).get(path, {}))
+            return SimpleNamespace(**fields)
+
+        out, err = io.StringIO(), io.StringIO()
+
+        def write_line(value, **kwargs):
+            if broken_diagnostic and value.startswith("KH_WSL_PAIR_"):
+                raise OSError(self.hostile)
+            print(value, **kwargs)
+
+        provision = provision or self.provision
+        # Ordinary controller tests hash a small file against the known SHA-256 of b"abc".
+        codex_pin = nullcontext() if published_codex else patch.multiple(
+            pair, CODEX_SIZE=3, CODEX_SHA256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        with (patch.object(pair, "os", fake_os),
+              codex_pin,
+              patch.object(sys, "argv", ["controller", str(self.bridge), str(self.runtime)]),
+              patch.object(Path, "lstat", windows_executable_stat),
+              patch.object(pair, "windows_directory", side_effect=provision),
+              patch.object(wsl_mcp_temp, "windows_directory", side_effect=provision),
+              patch.object(pair, "run_fixture", side_effect=probes),
+              patch.object(pair, "print", write_line, create=True),
+              redirect_stdout(out), redirect_stderr(err)):
+            status = pair.main()
+        return status, out.getvalue(), err.getvalue().splitlines()
+
+    def test_source_checks_name_the_image_and_reject_wrong_type_links_and_size(self):
+        for path, target in ((self.bridge, "source-bridge"), (self.runtime, "source-test"),
+                             (self.codex, "source-codex")):
+            with self.subTest(target=target):
+                path.unlink()
+                path.mkdir()
+                self.assertEqual(self.run_controller(), (
+                    1, "", [f"KH_WSL_PAIR_PHASE {target}", "KH_WSL_PAIR_DETAIL file-path-type", self.fail_marker]))
+                path.rmdir()
+                path.write_bytes(b"abc" if path == self.codex else b"synthetic executable")
+
+        for path, target, attrs, detail in (
+            (self.bridge, "source-bridge", {"st_nlink": 2}, "file-link-count"),
+            (self.runtime, "source-test", {"st_file_attributes": 0x400}, "file-path-type"),
+            (self.codex, "source-codex", {"st_file_attributes": 0x400}, "file-path-type"),
+            (self.codex, "source-codex", {"st_size": 416_707_887}, "file-size"),
+            (self.codex, "source-codex", {"st_size": 416_707_889}, "file-size"),
+        ):
+            with self.subTest(target=target, detail=detail):
+                self.assertEqual(self.run_controller(stat_overrides={path: attrs}, published_codex=True), (
+                    1, "", [f"KH_WSL_PAIR_PHASE {target}", f"KH_WSL_PAIR_DETAIL {detail}", self.fail_marker]))
+        self.bridge.write_bytes(b"")
+        self.assertEqual(self.run_controller(), (
+            1, "", ["KH_WSL_PAIR_PHASE source-bridge", "KH_WSL_PAIR_DETAIL file-size", self.fail_marker]))
+        self.assertFalse(self.stage.exists())
+
+    def test_pinned_codex_is_not_an_upload_candidate(self):
+        # Model only the official client's size and hash, not a 397 MiB test file.
+        published_digest = "3f42b12274b353ecb3ec555e6c8d0a43f6c6cb29c3a546179bc12dee4855deb6"
+
+        def file_digest(source, algorithm):
+            self.assertEqual((Path(source.name), source.mode, algorithm), (self.codex, "rb", "sha256"))
+            self.assertFalse(self.stage.exists())
+            return SimpleNamespace(hexdigest=lambda: published_digest)
+
+        used_clients = []
+
+        def probe(_command, _root, checks, **_):
+            if checks is not None:
+                checks(RECORD, "synthetic")
+
+        def check_client(codex, bridge, *_args, **_):
+            used_clients.append((codex, bridge))
+
+        with (patch.object(hashlib, "file_digest", side_effect=file_digest) as hashed,
+              patch.object(pair, "check_codex_fixture", side_effect=check_client)):
+            self.assertEqual(self.run_controller(probes=probe, published_codex=True,
+                                                 stat_overrides={self.codex: {"st_size": 416_707_888}}), (
+                0, "PASS: staged read and trusted-write fixtures verified before upload.\n", []))
+        hashed.assert_called_once()
+        self.assertEqual(used_clients, [(self.codex, self.stage / HELPER)] * 2)
+        self.assertEqual({child.name for child in self.stage.iterdir()}, {HELPER, RUNTIME})
+        self.assertEqual((self.stage / HELPER).read_bytes(), b"synthetic bridge")
+        self.assertEqual((self.stage / RUNTIME).read_bytes(), b"synthetic runtime")
+
+    def test_codex_with_the_expected_size_but_wrong_contents_is_rejected(self):
+        self.codex.write_bytes(b"abd")
+        rejected = (1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker])
+        self.assertEqual(self.run_controller(), rejected)
+        self.assertEqual(self.run_controller(published_codex=True,
+                                             stat_overrides={self.codex: {"st_size": 416_707_888}}), rejected)
+        self.assertFalse(self.stage.exists())
+
+    def test_codex_digest_read_failure_is_reported_without_file_data(self):
+        with patch.object(hashlib, "file_digest", side_effect=OSError(self.hostile)):
+            self.assertEqual(self.run_controller(), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker]))
+        self.assertFalse(self.stage.exists())
+
+    def test_codex_symlink_and_hard_link_are_rejected_before_hashing(self):
+        alias = self.root / "alias.exe"
+        os.link(self.codex, alias)
+        with patch.object(hashlib, "file_digest") as hashed:
+            self.assertEqual(self.run_controller(), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", "KH_WSL_PAIR_DETAIL file-link-count", self.fail_marker]))
+            self.codex.unlink()
+            self.codex.symlink_to(alias)
+            self.assertEqual(self.run_controller(), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", "KH_WSL_PAIR_DETAIL file-path-type", self.fail_marker]))
+        hashed.assert_not_called()
+        self.assertFalse(self.stage.exists())
+
+    def test_pair_sources_named_codex_exe_still_obey_the_200_mib_limit(self):
+        for role, phase in (("bridge", "source-bridge"), ("runtime", "source-test")):
+            with self.subTest(role=role):
+                original = getattr(self, role)
+                renamed = self.root / "codex.exe"
+                original.rename(renamed)
+                setattr(self, role, renamed)
+                for size in (209_715_201, 416_707_888):
+                    with self.subTest(size=size):
+                        self.assertEqual(self.run_controller(stat_overrides={renamed: {"st_size": size}}), (
+                            1, "", [f"KH_WSL_PAIR_PHASE {phase}", "KH_WSL_PAIR_DETAIL file-size", self.fail_marker]))
+                self.assertFalse(self.stage.exists())
+                self.assertEqual(self.run_controller(stat_overrides={renamed: {"st_size": 209_715_200}}), (
+                    0, "PASS: staged read and trusted-write fixtures verified before upload.\n", []))
+                self.remove_staged_pair()
+                renamed.rename(original)
+                setattr(self, role, original)
+
+    def test_both_staged_copies_are_also_size_checked(self):
+        for index, name in enumerate((HELPER, RUNTIME)):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_controller(stat_overrides={self.stage / name: {"st_size": 209_715_201}}), (
+                    1, "", ["KH_WSL_PAIR_PHASE pair-stage", "KH_WSL_PAIR_DETAIL file-size", self.fail_marker]))
+                self.assertEqual({child.name for child in self.stage.iterdir()}, set((HELPER, RUNTIME)[:index + 1]))
+                for child in self.stage.iterdir():
+                    child.unlink()
+                self.stage.rmdir()
+
+    def test_private_directory_failure_distinguishes_pair_and_database(self):
+        real_provision = wsl_mcp_temp.windows_directory
+        (self.root / "mock-powershell").touch()
+        for setup, target, detail in (
+            (b"KH_WSL_DIRECTORY_ANCESTORS\r\n", "pair-protect", "directory-ancestors"),
+            (b"KH_WSL_DIRECTORY_CREATE\r\n", "workspace-protect", "directory-create"),
+            (b"KH_WSL_DIRECTORY_CREATE\r\nextra", "workspace-protect", None),
+            (self.hostile.encode(), "workspace-protect", None),
+        ):
+            with self.subTest(target=target, recognized=setup.endswith(b"\r\n")):
+                def provision(parent, name, challenge, **kwargs):
+                    if challenge or target == "pair-protect":
+                        return real_provision(parent, name, challenge, **kwargs)
+                    return self.provision(parent, name, challenge, **kwargs)
+
+                result = SimpleNamespace(returncode=1, stdout=setup, stderr=self.hostile.encode())
+                with (patch.dict(os.environ, {"SystemRoot": str(self.root)}),
+                      patch.object(wsl_mcp_temp, "WINDOWS_POWERSHELL", "mock-powershell"),
+                      patch.object(subprocess, "run", return_value=result)):
+                    details = [f"KH_WSL_PAIR_DETAIL {detail}"] if detail else []
+                    self.assertEqual(self.run_controller(provision=provision), (
+                        1, "", [f"KH_WSL_PAIR_PHASE {target}", *details, self.blocked_marker]))
+                if target == "workspace-protect":
+                    self.remove_staged_pair()
+
+    def remove_staged_pair(self):
+        for name in (HELPER, RUNTIME):
+            (self.stage / name).unlink()
+        self.stage.rmdir()
+
+    def test_each_probe_failure_is_identified_without_skipping_workspace_cleanup(self):
+        class UnsafeMessage(RuntimeError):
+            def __str__(self):
+                raise AssertionError("diagnostics must not stringify the exception")
+
+        for index, phase in enumerate(("read-empty", "read-check", "write-empty",
+                                       "write-ready-only", "write-extra", "write-check")):
+            with self.subTest(phase=phase):
+                self.assertEqual(self.run_controller(probes=[None] * index + [UnsafeMessage(self.hostile)]), (
+                    1, "", [f"KH_WSL_PAIR_PHASE {phase}", self.fail_marker]))
+                self.assertFalse(self.workspace.exists())
+                self.remove_staged_pair()
+
+    def test_probe_and_cleanup_failures_both_surface_and_leave_unknown_files_untouched(self):
+        def probe(*args, **kwargs):
+            (self.workspace / "unrecognized").write_text("keep")
+            raise RuntimeError(self.hostile)
+
+        self.assertEqual(self.run_controller(probes=probe), (
+            1, "", ["KH_WSL_PAIR_PHASE read-empty", "KH_WSL_PAIR_PHASE workspace-cleanup", self.blocked_marker]))
+        self.assertEqual((self.workspace / "unrecognized").read_text(), "keep")
+
+    def test_final_composition_failure_is_distinct_from_workspace_cleanup(self):
+        def probe(*args, **kwargs):
+            (self.stage / "extra").touch()
+
+        self.assertEqual(self.run_controller(probes=probe), (
+            1, "", ["KH_WSL_PAIR_PHASE pair-final", self.fail_marker]))
+        self.assertFalse(self.workspace.exists())
+
+    def test_broken_diagnostic_preserves_failure_marker_and_status(self):
+        error = RuntimeError(self.hostile)
+        self.assertEqual(self.run_controller(probes=[error], broken_diagnostic=True),
+                         (1, "", [self.fail_marker]))
+        self.assertFalse(self.workspace.exists())
+
+    def test_success_emits_only_the_previous_marker_and_retains_two_files(self):
+        order = []
+
+        def probe(command, root, checks, *, probe=None, workspace=None, **_):
+            self.assertEqual(command[0], str(self.stage / RUNTIME))
+            self.assertEqual(root, self.workspace)
+            order.append((workspace is not None, probe, checks is not None))
+
+        self.assertEqual(self.run_controller(probes=probe), (
+            0, "PASS: staged read and trusted-write fixtures verified before upload.\n", []))
+        self.assertEqual(order, [(False, "empty", False), (False, None, True),
+                                 (True, "empty", False), (True, "ready-only", False),
+                                 (True, "extra", False), (True, None, True)])
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual({child.name for child in self.stage.iterdir()}, {HELPER, RUNTIME})
 
 
 if __name__ == "__main__":
