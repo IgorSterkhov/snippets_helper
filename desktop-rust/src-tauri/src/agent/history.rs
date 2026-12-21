@@ -3,7 +3,7 @@ use super::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_MUTATIONS: usize = 20;
+pub(super) const MAX_MUTATIONS: usize = 20;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MUTATIONS_PER_MINUTE: i64 = 60;
 
@@ -19,7 +19,7 @@ pub fn list_history(
         return Err(AgentError::new("invalid", "Invalid history page"));
     }
     let mut statement = conn.prepare(
-        "SELECT o.sequence,o.operation_id,o.label,o.source,o.created_at,o.mutation_count,
+        "SELECT o.sequence,o.operation_id,substr(o.label,1,200),o.source,o.created_at,o.mutation_count,
                 (SELECT COUNT(*) FROM agent_revisions r WHERE r.operation_id=o.operation_id),
                 (SELECT COUNT(*) FROM agent_revisions r WHERE r.operation_id=o.operation_id AND r.undone_by IS NOT NULL)
          FROM agent_operations o WHERE (?1 IS NULL OR o.sequence<?1) ORDER BY o.sequence DESC LIMIT ?2")?;
@@ -108,41 +108,63 @@ fn authorize_modules(policy: &AccessPolicy, request: &WriteGroup) -> Result<(), 
     Ok(())
 }
 
-fn authorize_folder(policy: &AccessPolicy, folder: &str) -> Result<(), AgentError> {
-    if policy.note_folder_uuids.iter().any(|id| id == folder) {
+fn authorize_folder(
+    conn: &Connection,
+    policy: &AccessPolicy,
+    folder: &str,
+) -> Result<(), AgentError> {
+    if policy.note_folder_uuids.iter().any(|id| id == folder)
+        && matches!(store::identity(conn, "note_folders", folder), Ok((_, ref status, _)) if status != "deleted")
+    {
         Ok(())
     } else {
         Err(forbidden())
     }
 }
 
-fn authorize_current_folders(
+fn authorize_current_note(
     conn: &Connection,
     policy: &AccessPolicy,
-    request: &WriteGroup,
-) -> Result<(), AgentError> {
+    uuid: &str,
+) -> Result<bool, AgentError> {
+    // Include tombstones when deciding uniqueness. A missing row does not
+    // establish scope: preflight must find a matching receipt for an update.
+    let mut stmt = conn.prepare(
+        "SELECT f.uuid FROM notes n LEFT JOIN note_folders f ON f.id=n.folder_id WHERE n.uuid=?1 LIMIT 2",
+    )?;
+    let mut rows = stmt.query([uuid])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let folder: Option<String> = row.get(0)?;
+    if rows.next()?.is_some() {
+        return Err(forbidden());
+    }
+    authorize_folder(conn, policy, folder.as_deref().ok_or_else(forbidden)?)?;
+    Ok(true)
+}
+
+fn authorize_current_folders<'a>(
+    conn: &Connection,
+    policy: &AccessPolicy,
+    request: &'a WriteGroup,
+) -> Result<BTreeSet<&'a RecordRef>, AgentError> {
+    let mut absent_updates = BTreeSet::new();
     for mutation in &request.mutations {
         if mutation.target.kind != RecordKind::Note {
             continue;
         }
         if mutation.create {
             if let Some(folder) = mutation.fields.get("folder_uuid").and_then(|v| v.as_str()) {
-                authorize_folder(policy, folder)?;
+                authorize_folder(conn, policy, folder)?;
             }
         }
-        // This is a scope check only, not an existence/lifecycle check: a
-        // permitted successful retry also works after later content changes.
-        let mut stmt = conn.prepare(
-            "SELECT f.uuid FROM notes n JOIN note_folders f ON f.id=n.folder_id WHERE n.uuid=?1",
-        )?;
-        let folders = stmt
-            .query_map([&mutation.target.uuid], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for folder in folders {
-            authorize_folder(policy, &folder)?;
+        let current = authorize_current_note(conn, policy, &mutation.target.uuid)?;
+        if !current && !mutation.create {
+            absent_updates.insert(&mutation.target);
         }
     }
-    Ok(())
+    Ok(absent_updates)
 }
 
 fn unit_target(mutation: &Mutation, current: Option<&Snapshot>) -> Result<RecordRef, AgentError> {
@@ -183,7 +205,6 @@ pub(super) fn preflight(
     request: &WriteGroup,
 ) -> Result<(String, Option<WriteResult>), AgentError> {
     authorize_modules(policy, request)?;
-    authorize_current_folders(&tx, policy, request)?;
     store::valid_uuid(&request.request_id)?;
     if request.mutations.is_empty()
         || request.mutations.len() > MAX_MUTATIONS
@@ -194,12 +215,25 @@ pub(super) fn preflight(
             "Group must contain 1–20 mutations and at most 1 MiB",
         ));
     }
+    let absent_updates = authorize_current_folders(tx, policy, request)?;
     let hash = store::digest(request)?;
     let cached: Option<(String,String)> = tx.query_row(
         "SELECT payload_hash,result_json FROM agent_operations WHERE credential_id=?1 AND request_id=?2",
         params![policy.credential_id,request.request_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((old_hash, json)) = cached {
-        let mut result: WriteResult = serde_json::from_str(&json)?;
+        // A replay of an absent update needs the matching request and its
+        // original in-scope result. Do not expose a mismatch or unreadable
+        // history while the target's scope is still unproven.
+        if !absent_updates.is_empty() && old_hash != hash {
+            return Err(forbidden());
+        }
+        let mut result: WriteResult = serde_json::from_str(&json).map_err(|e| {
+            if absent_updates.is_empty() {
+                AgentError::from(e)
+            } else {
+                forbidden()
+            }
+        })?;
         // Original scope is checked too: moved/purged records cannot turn a
         // previously restricted cached image into an authorized disclosure.
         for record in &result.records {
@@ -212,12 +246,21 @@ pub(super) fn preflight(
             }
             if record.target.kind == RecordKind::Note {
                 authorize_folder(
+                    tx,
                     policy,
                     record.fields["folder_uuid"]
                         .as_str()
                         .ok_or_else(forbidden)?,
                 )?;
+                // A reused ID can name entirely different targets. Do not
+                // disclose a mismatch until the cached targets also pass.
+                authorize_current_note(tx, policy, &record.target.uuid)?;
             }
+        }
+        if !absent_updates.iter().all(|target| {
+            result.records.iter().any(|record| &record.target == *target)
+        }) {
+            return Err(forbidden());
         }
         if old_hash != hash {
             return Err(AgentError::new(
@@ -227,6 +270,9 @@ pub(super) fn preflight(
         }
         result.replayed = true;
         return Ok((hash, Some(result)));
+    }
+    if !absent_updates.is_empty() {
+        return Err(forbidden());
     }
     Ok((hash, None))
 }
@@ -346,6 +392,8 @@ pub(super) fn apply_in_transaction(
         request.mutations.len(),
     )?;
     for (order, (target, before)) in units.iter().enumerate() {
+        // Task snapshots revalidate every live child, including unchanged
+        // descendants of a checkbox reparented by this group.
         let after = store::read(&tx, target)?;
         insert_revision(&tx, &result.operation_id, order, before.as_ref(), &after)?;
     }
@@ -359,10 +407,10 @@ fn insert_operation(
     label: &str,
     count: usize,
 ) -> Result<(), AgentError> {
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT INTO agent_operations(operation_id,credential_id,request_id,payload_hash,label,source,created_at,committed_at_ms,mutation_count,result_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![result.operation_id,agent.map(|(p,_,_)|p.credential_id.as_str()),agent.map(|(_,r,_)|r.request_id.as_str()),agent.map(|(_,_,h)|h),label,if agent.is_some(){"agent"}else{"user_undo"},store::now(),chrono::Utc::now().timestamp_millis(),count as i64,serde_json::to_string(result)?])?;
-    Ok(())
+    require_journal_insert(inserted)
 }
 
 fn insert_revision(
@@ -372,9 +420,16 @@ fn insert_revision(
     before: Option<&Snapshot>,
     after: &Snapshot,
 ) -> Result<(), AgentError> {
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT INTO agent_revisions(operation_id,unit_order,record_kind,record_uuid,before_json,after_json) VALUES(?1,?2,?3,?4,?5,?6)",
         params![operation,order as i64,after.target.kind.name(),after.target.uuid,serde_json::to_string(&before)?,serde_json::to_string(after)?])?;
+    require_journal_insert(inserted)
+}
+
+fn require_journal_insert(inserted: usize) -> Result<(), AgentError> {
+    if inserted != 1 {
+        return Err(AgentError::new("storage", "Recovery history was not recorded"));
+    }
     Ok(())
 }
 
@@ -382,21 +437,22 @@ pub fn undo_operation(
     conn: &mut Connection,
     operation_id: &str,
 ) -> Result<WriteResult, AgentError> {
-    undo(conn, operation_id, None)
+    undo_prepared(conn, operation_id, None, |result, _| Ok(result))
 }
 pub fn undo_record(
     conn: &mut Connection,
     operation_id: &str,
     target: &RecordRef,
 ) -> Result<WriteResult, AgentError> {
-    undo(conn, operation_id, Some(target))
+    undo_prepared(conn, operation_id, Some(target), |result, _| Ok(result))
 }
 
-fn undo(
+pub(super) fn undo_prepared<T>(
     conn: &mut Connection,
     operation_id: &str,
     target: Option<&RecordRef>,
-) -> Result<WriteResult, AgentError> {
+    prepare: impl FnOnce(WriteResult, BTreeSet<RecordRef>) -> Result<T, AgentError>,
+) -> Result<T, AgentError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let source: Option<String> = tx
         .query_row(
@@ -462,11 +518,14 @@ fn undo(
         ));
     }
     let mut restored = Vec::new();
+    let mut affected = BTreeSet::new();
     for (before, after) in &selected {
         let snapshot = match before {
             Some(before) => store::restore(&tx, before, after)?,
             None => store::tombstone(&tx, after)?,
         };
+        affected.insert(snapshot.target.clone());
+        affected.extend(after.children.iter().chain(&snapshot.children).map(|child| child.target.clone()));
         restored.push(snapshot);
     }
     let result = WriteResult {
@@ -480,8 +539,9 @@ fn undo(
     insert_operation(&tx, &result, None, "Undo agent operation", restored.len())?;
     for (order, ((_, after), restored)) in selected.iter().zip(&restored).enumerate() {
         insert_revision(&tx, &result.operation_id, order, Some(after), restored)?;
-        tx.execute("UPDATE agent_revisions SET undone_by=?1 WHERE operation_id=?2 AND record_kind=?3 AND record_uuid=?4",params![result.operation_id,operation_id,after.target.kind.name(),after.target.uuid])?;
+        require_journal_insert(tx.execute("UPDATE agent_revisions SET undone_by=?1 WHERE operation_id=?2 AND record_kind=?3 AND record_uuid=?4 AND undone_by IS NULL",params![result.operation_id,operation_id,after.target.kind.name(),after.target.uuid])?)?;
     }
+    let prepared = prepare(result, affected)?;
     tx.commit()?;
-    Ok(result)
+    Ok(prepared)
 }

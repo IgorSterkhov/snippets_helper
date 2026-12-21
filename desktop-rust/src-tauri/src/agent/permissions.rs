@@ -1,5 +1,5 @@
 //! Profile-local access settings. Never exposed as MCP operations.
-use super::{store, AccessPolicy, AgentError};
+use super::{store, ui, AccessPolicy, AgentError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use serde::Serialize;
@@ -24,6 +24,7 @@ pub(super) struct StoredAccess {
     pub modules: Vec<String>,
     pub folders: Vec<String>,
     pub has_credential: bool,
+    pub trusted_write: bool,
 }
 
 #[derive(Serialize)]
@@ -98,6 +99,7 @@ pub(super) fn settings(conn: &Connection) -> Result<StoredAccess, AgentError> {
         modules,
         folders,
         has_credential,
+        trusted_write: has_credential && active_write_grant(conn),
     })
 }
 
@@ -136,8 +138,9 @@ pub(super) fn configure(
 ) -> Result<(), AgentError> {
     validate_scopes(modules, folders)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous = settings(&tx)?;
     if enabled && !folders.is_empty() {
-        let (choices, _) = folder_choices(&tx, &settings(&tx)?.folders)?;
+        let (choices, _) = folder_choices(&tx, &previous.folders)?;
         if !modules.iter().any(|m| m == "notes")
             || folders.iter().any(|uuid| !choices.iter().any(|row| &row.uuid == uuid))
         {
@@ -147,16 +150,29 @@ pub(super) fn configure(
             ));
         }
     }
+    let same_scope = same_choices(&previous.modules, modules) && same_choices(&previous.folders, folders);
+    let keep_key = enabled && (same_scope || !has_grant(&tx)?);
+    if !enabled || !same_scope {
+        clear_write_grant(&tx)?;
+    }
+    // Keep the persisted ordering on an equivalent save, so that scope
+    // comparison is stable and merely reordering a list cannot revoke access.
+    let (modules, folders) = if same_scope {
+        (&previous.modules[..], &previous.folders[..])
+    } else {
+        (modules, folders)
+    };
     tx.execute(
         "INSERT INTO agent_mcp_access(singleton,enabled,modules,note_folders) VALUES(1,?1,?2,?3)
          ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled,modules=excluded.modules,
            note_folders=excluded.note_folders,
-           credential_id=CASE WHEN excluded.enabled THEN credential_id ELSE NULL END,
-           secret_hash=CASE WHEN excluded.enabled THEN secret_hash ELSE NULL END",
+           credential_id=CASE WHEN ?4 THEN credential_id ELSE NULL END,
+           secret_hash=CASE WHEN ?4 THEN secret_hash ELSE NULL END",
         params![
             enabled,
             serde_json::to_string(modules)?,
-            serde_json::to_string(folders)?
+            serde_json::to_string(folders)?,
+            keep_key,
         ],
     )?;
     tx.commit()?;
@@ -165,24 +181,129 @@ pub(super) fn configure(
 
 /// Invalidate the credential without altering module or folder selections.
 pub(super) fn revoke(conn: &mut Connection) -> Result<(), AgentError> {
-    conn.execute(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    clear_write_grant(&tx)?;
+    tx.execute(
         "UPDATE agent_mcp_access SET credential_id=NULL,secret_hash=NULL WHERE singleton=1",
         [],
     )?;
-    Ok(())
+    tx.commit().map_err(Into::into)
 }
 
 /// Trusted caller only. The new secret is returned once and never stored as plaintext.
 pub(super) fn rotate(conn: &mut Connection) -> Result<String, AgentError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let secret = replace_key(&tx)?;
+    tx.commit()?;
+    Ok(secret)
+}
+
+fn replace_key(conn: &Connection) -> Result<String, AgentError> {
+    clear_write_grant(conn)?;
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let hash: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
-    if tx.execute("UPDATE agent_mcp_access SET credential_id=?1,secret_hash=?2 WHERE singleton=1 AND enabled=1",
+    if conn.execute("UPDATE agent_mcp_access SET credential_id=?1,secret_hash=?2 WHERE singleton=1 AND enabled=1",
         params![Uuid::new_v4().to_string(), hash.as_slice()])? != 1 {
         return Err(denied());
     }
+    Ok(secret)
+}
+
+fn same_choices(first: &[String], second: &[String]) -> bool {
+    first.len() == second.len() && first.iter().collect::<BTreeSet<_>>() == second.iter().collect()
+}
+
+fn computer_id() -> Result<String, AgentError> {
+    hostname::get().ok().filter(|name| !name.is_empty())
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| AgentError::new("settings", "Cannot identify this computer"))
+}
+
+fn has_grant(conn: &Connection) -> Result<bool, AgentError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_mcp_write_grant)", [], |row| row.get(0))?)
+}
+
+fn clear_write_grant(conn: &Connection) -> Result<(), AgentError> {
+    conn.execute("DELETE FROM agent_mcp_write_grant WHERE singleton=1", [])?;
+    conn.execute("DELETE FROM app_settings WHERE setting_key=?1", [ui::TRUSTED_WRITES_KEY])?;
+    Ok(())
+}
+
+pub(super) fn review_changed() -> AgentError {
+    AgentError::new("review_changed", "Saved access or folder details changed; review MCP settings again")
+}
+
+/// Bind consent to the displayed scope, including the selected live folder
+/// labels and displayed parents, never to the renderer's untrusted draft.
+pub(super) fn write_review(
+    conn: &Connection,
+    access: &StoredAccess,
+    choices: &[SelectableFolder],
+) -> Result<Option<String>, AgentError> {
+    let selected: Vec<_> = choices.iter().filter(|row| access.folders.contains(&row.uuid)).collect();
+    if !access.enabled || selected.len() != access.folders.len() || !access.modules.iter().any(|m| m != "notes" || !selected.is_empty()) {
+        return Ok(None);
+    }
+    let profile: String = conn.query_row("SELECT profile_uuid FROM agent_local_profile WHERE singleton=1", [], |row| row.get(0))?;
+    let credential: Option<String> = conn.query_row("SELECT credential_id FROM agent_mcp_access WHERE singleton=1", [], |row| row.get(0))?;
+    let host = computer_id()?;
+    Ok(Some(store::digest(&(profile, host, credential, &access.modules, &access.folders, selected))?))
+}
+
+pub(super) fn rotate_write(
+    conn: &mut Connection,
+    fingerprint: &str,
+    enabled: bool,
+    modules: &[String],
+    folders: &[String],
+    window_is_live: impl Fn() -> bool,
+) -> Result<String, AgentError> {
+    validate_scopes(modules, folders)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let access = settings(&tx)?;
+    let (choices, _) = folder_choices(&tx, &access.folders)?;
+    if !window_is_live() || !enabled || !same_choices(&access.modules, modules) || !same_choices(&access.folders, folders)
+        || write_review(&tx, &access, &choices)?.as_deref() != Some(fingerprint)
+    {
+        return Err(review_changed());
+    }
+    let host = computer_id()?;
+    let secret = replace_key(&tx)?;
+    if tx.execute(
+        "INSERT INTO agent_mcp_write_grant(singleton,profile_uuid,computer_id,credential_id,modules,note_folders)
+         SELECT a.singleton,p.profile_uuid,?1,a.credential_id,a.modules,a.note_folders
+         FROM agent_mcp_access a JOIN agent_local_profile p USING(singleton) WHERE a.singleton=1",
+        [&host],
+    )? != 1 || tx.execute(
+        "INSERT INTO app_settings(computer_id,setting_key,setting_value) VALUES(?1,?2,'true')",
+        params![host, ui::TRUSTED_WRITES_KEY],
+    )? != 1 {
+        return Err(AgentError::new("storage", "Trusted write access could not be saved"));
+    }
+    if !window_is_live() { return Err(review_changed()); }
     tx.commit()?;
     Ok(secret)
+}
+
+#[cfg(test)]
+pub(super) fn test_rotate_write(conn: &mut Connection) -> String {
+    let access = settings(conn).unwrap();
+    let (choices, _) = folder_choices(conn, &access.folders).unwrap();
+    let fingerprint = write_review(conn, &access, &choices).unwrap().unwrap();
+    rotate_write(conn, &fingerprint, access.enabled, &access.modules, &access.folders, || true).unwrap()
+}
+
+pub(super) fn active_write_grant(conn: &Connection) -> bool {
+    active_key(conn).is_ok_and(|(session, _)| trusted_writes_allowed(conn, &session))
+}
+
+/// Only the endpoint-owning instance may invalidate a stale grant on startup.
+pub(super) fn prune_stale_grant(conn: &mut Connection) -> Result<(), AgentError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !active_write_grant(&tx) {
+        clear_write_grant(&tx)?;
+    }
+    tx.commit().map_err(Into::into)
 }
 
 /// The derived HMAC key never leaves trusted memory/SQLite; it is not a public verifier.
@@ -221,8 +342,7 @@ pub(super) fn authenticate(conn: &Connection, secret: &str) -> Result<Session, A
 }
 
 /// Call inside the same SQLite transaction as the read (not just handshake).
-/// This only grants reads. A future write resolver must additionally require
-/// `ui::trusted_writes_enabled` at both backed-write authorization points.
+/// This only grants reads.
 pub(super) fn resolve_read(
     conn: &Connection,
     session: &Session,
@@ -246,4 +366,32 @@ pub(super) fn resolve_read(
         modules,
         note_folder_uuids,
     })
+}
+
+/// Only inspect the canonical app setting after resolving the live session.
+/// A malformed setting is write-denied without taking away working reads.
+pub(super) fn trusted_writes_allowed(conn: &Connection, session: &Session) -> bool {
+    let Ok(host) = computer_id() else { return false; };
+    matches!(ui::trusted_writes_enabled(conn), Ok(true)) && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_mcp_write_grant g
+         JOIN agent_mcp_access a USING(singleton) JOIN agent_local_profile p USING(singleton)
+         WHERE g.singleton=1 AND g.profile_uuid=?1 AND p.profile_uuid=?1
+           AND g.credential_id=?2 AND a.credential_id=?2 AND g.computer_id=?3
+           AND a.enabled=1 AND a.modules=g.modules AND a.note_folders=g.note_folders)",
+        params![session.profile_id, session.credential_id, host], |row| row.get::<_, bool>(0),
+    ).unwrap_or(false)
+}
+
+/// The trusted settings workflow must rotate the credential when granting
+/// writes. The protocol never changes either the grant or the credential.
+pub(super) fn resolve_write(
+    conn: &Connection,
+    session: &Session,
+) -> Result<AccessPolicy, AgentError> {
+    let policy = resolve_read(conn, session)?;
+    if trusted_writes_allowed(conn, session) {
+        Ok(policy)
+    } else {
+        Err(AgentError::new("forbidden", "Trusted writes are not enabled"))
+    }
 }

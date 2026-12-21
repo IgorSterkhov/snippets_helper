@@ -310,16 +310,7 @@ pub fn write<T, E: Into<AgentError>>(
     write_with_preflight(
         conn,
         guards,
-        |source| {
-            let path = source.path().filter(|p| !p.is_empty()).ok_or_else(|| {
-                AgentError::new("backup", "Enabled writes require a persistent profile")
-            })?;
-            let directory = std::path::Path::new(path)
-                .parent()
-                .ok_or_else(|| AgentError::new("backup", "Missing profile directory"))?
-                .join("agent-backups");
-            backup::ensure_daily_backup(source, &directory).map(|_| ())
-        },
+        backup::ensure_profile_backup,
         action,
     )
 }

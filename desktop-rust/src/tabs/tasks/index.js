@@ -2,16 +2,20 @@ import { call } from '../../tauri-api.js';
 import { showToast } from '../../components/toast.js';
 import { showModal } from '../../components/modal.js';
 import { tasksCSS } from './tasks-css.js';
-import { renderCard, resetCollapseState, invalidateCheckboxCache, invalidateAllCheckboxCache, loadCheckboxes, loadTaskLinks, focusAfterReload } from './card.js';
+import { renderCard, resetCollapseState, invalidateCheckboxCache, invalidateAllCheckboxCache, focusAfterReload } from './card.js';
 import { renderPinnedChips, renderFilterDropdown } from './dropdown.js';
 import { helpButton } from '../sql/sql-help.js';
 import { TASKS_HELP_HTML } from './help-content.js';
 import { installTaskDnd, commitCardMetaChange, commitCardReorder, commitCheckboxReorder, commitPinnedChipReorder } from './dnd.js';
 import {
   anyTaskDirty,
+  applyStagedTaskAggregate,
   loadTaskAggregate,
   markAllDirtyTaskIssues,
+  markTaskIssue,
   registerCreatedTask,
+  stageTaskAggregate,
+  taskEntry,
   taskIsDirty,
   taskModel,
 } from './task-editing.js';
@@ -148,17 +152,154 @@ function installSyncRefreshListener() {
 function installNativeTaskListener() {
   if (nativeTaskListenerInstalled) return;
   nativeTaskListenerInstalled = true;
+  let deferred = null, running = false, requested = false;
+  const schedule = (agentChanged = false) => {
+    requested ||= agentChanged;
+    if (running) return;
+    running = true;
+    setTimeout(async () => {
+      try {
+        // A blur is only a wake-up, not a request. Check after blur handlers
+        // have started autosave and the next control has received focus.
+        while (true) {
+          const catchUp = getTaskCatchUp(deferred);
+          if (!requested && !catchUp?.ready) break;
+          requested = false;
+          deferred = await refreshNativeTaskViews(catchUp?.protectedCards);
+        }
+      } catch (error) {
+        showToast('Could not refresh tasks: ' + (error?.message || error), 'error');
+      } finally { running = false; }
+    }, 0);
+  };
   window.addEventListener('agent:content-changed', async (event) => {
-    if (!state.root) return;
-    const kind = event.detail?.kind;
-    if (kind && !['task', 'checkbox', 'task_link'].includes(kind)) return;
-    if (anyTaskDirty()) {
+    const kinds = ['task', 'checkbox', 'task_link'];
+    const {kind, targets, agentSync} = event.detail || {};
+    if (!agentSync && ((kind && !kinds.includes(kind)) ||
+        (Array.isArray(targets) && !targets.some(target => kinds.includes(target.kind))))) return;
+    if (agentSync || Array.isArray(targets)) {
+      schedule(true);
+    } else if (anyTaskDirty()) {
       markAllDirtyTaskIssues('This task changed elsewhere. Your unsaved draft is still open; the next save will check its original revision.');
-      return;
+    } else {
+      invalidateAllCheckboxCache();
+      await reloadAll();
     }
-    invalidateAllCheckboxCache();
-    await reloadAll();
   });
+  const retry = () => { if (deferred) schedule(); };
+  window.addEventListener('focusout', (event) => {
+    if (isTaskViewInput(event.target)) retry();
+  });
+  window.addEventListener('tasks:editing-settled', retry);
+}
+
+function isTaskViewInput(element) {
+  return state.root?.contains(element) && element?.matches('input, textarea, select, [contenteditable=true]');
+}
+
+function isTaskEntryBusy(entry) {
+  return !!(entry?.dirtyKeys.size || entry?.pendingCount);
+}
+
+function getTaskCatchUp(deferred) {
+  if (!deferred) return null;
+  const focused = document.activeElement;
+  const editing = isTaskViewInput(focused);
+  const focusedCard = editing && focused.closest('.task-card')?.dataset.taskId;
+  let ready = deferred.fullRender && !editing && !anyTaskDirty();
+  const protectedCards = new Set();
+  for (const id of deferred.cards) {
+    if (String(id) === focusedCard || isTaskEntryBusy(taskEntry(id))) protectedCards.add(id);
+    else ready = true;
+  }
+  return { ready, protectedCards };
+}
+
+async function refreshNativeTaskViews(protectedCards) {
+  if (!state.root) return null;
+  const filter = taskListFilter();
+  const [tasks, pinned, all, categories, statuses] = await Promise.all([
+    call('list_tasks', filter), call('list_pinned_tasks'),
+    call('list_tasks', { category: null, status: null }),
+    call('list_task_categories'), call('list_task_statuses'),
+  ]);
+  const models = new Map([...state.tasks, ...state.pinned, state.selectedTask, ...tasks, ...pinned]
+    .filter(Boolean).map(task => [task.id, task]));
+  const live = new Set(all.map(task => task.id));
+  const staged = await Promise.all([...models.values()].map(async model => {
+    if (!live.has(model.id)) return {model, deleted: true};
+    try { return {model, row: await stageTaskAggregate(model)}; }
+    catch { return {model}; } // Unverified data cannot replace an editor or be treated as deletion.
+  }));
+  if (JSON.stringify(filter) !== JSON.stringify(taskListFilter())) return null;
+
+  const focused = document.activeElement;
+  const editing = isTaskViewInput(focused);
+  const blocked = editing || anyTaskDirty();
+  const cards = new Set();
+  // There are no awaits after adoption: each replacement uses the very same
+  // verified snapshot, and protected cards keep both their DOM and witness.
+  for (const {model, row, deleted} of staged) {
+    const id = model.id;
+    if (!row && !deleted) {
+      // An inconclusive read must not consume a card's catch-up while it was
+      // still protected at dispatch. Once eligible, a failure ends that try.
+      if (protectedCards?.has(id)) cards.add(id);
+      continue;
+    }
+    const card = state.root.querySelector(`.task-card[data-task-id="${id}"]`);
+    const indexRow = state.root.querySelector(`.tasks-focus-row[data-task-id="${id}"]`);
+    const current = taskEntry(id);
+    const changed = deleted || (row && (current?.baseline.revision !== row.snapshot.record.revision ||
+      current?.baseline.profileId !== row.snapshot.profile_id));
+    if (isTaskEntryBusy(current)) {
+      if (deleted || (row?.entry === current && row.generation === current.generation &&
+          current.baseline.revision !== row.snapshot.record.revision)) {
+        markTaskIssue(id, deleted ? 'This task was deleted. Your unsaved draft is still open.'
+          : 'This task changed elsewhere. Your unsaved draft is still open; the next save will check its original revision.');
+      }
+      if (changed && (card || indexRow)) cards.add(id);
+      continue;
+    }
+    if (editing && card?.contains(focused)) {
+      if (changed) cards.add(id);
+      continue;
+    }
+    if (deleted) {
+      if (blocked) { card?.remove(); indexRow?.remove(); }
+      continue;
+    }
+    if (blocked && !card && !indexRow) continue;
+    if (blocked && !changed) continue;
+    const adopted = applyStagedTaskAggregate(row);
+    // A save can settle after staging but before adoption. Reread only when
+    // the staged value differed and the generation guard rejected it.
+    if (!adopted && changed) cards.add(id);
+    if (blocked && adopted) {
+      if (card) card.replaceWith(renderTaskViewCard(adopted.working.model, card.classList.contains('tasks-focus-card')));
+      if (indexRow) indexRow.replaceWith(renderFocusRow(adopted.working.model));
+    }
+  }
+  if (!blocked) {
+    state.tasks = tasks.filter(task => taskEntry(task.id));
+    state.pinned = pinned.filter(task => taskEntry(task.id));
+    state.categories = categories;
+    state.statuses = statuses;
+    state.orphanCatCount = all.filter(task => task.category_id == null).length;
+    state.orphanStatusCount = all.filter(task => task.status_id == null).length;
+    if (!live.has(state.expandedTaskId)) {
+      state.selectedTask = null;
+      state.expandedTaskId = null;
+    }
+    synchronizeTaskModels();
+    invalidateAllCheckboxCache();
+    renderPinnedStrip();
+    renderDropdowns();
+    renderLayoutToggle();
+    const scroll = state.root.querySelector('#tasks-cards-scroll');
+    if (scroll) renderPreparedTaskList(scroll);
+  }
+  return blocked || cards.size ? { fullRender: blocked, cards } : null;
 }
 
 function installAiTaskListener() {
@@ -303,13 +444,16 @@ async function loadStatuses() {
   }
 }
 
-async function loadTasks() {
-  const filter = {
+function taskListFilter() {
+  return {
     category: state.filter.category === 'all' ? null : state.filter.category,
     status:   state.filter.status === 'all'   ? null : state.filter.status,
   };
+}
+
+async function loadTasks() {
   try {
-    state.tasks = await call('list_tasks', filter);
+    state.tasks = await call('list_tasks', taskListFilter());
   } catch (e) {
     console.warn('list_tasks failed:', e);
     state.tasks = [];
@@ -483,9 +627,27 @@ async function renderTaskList({ allowDirtyTaskId = null } = {}) {
   }
   if (!(await preloadTaskAggregates([...state.tasks, ...state.pinned]))) return false;
   synchronizeTaskModels();
+  return renderPreparedTaskList(scroll);
+}
+
+function renderTaskViewCard(task, focus = false) {
+  const card = renderCard(task, {
+    expanded: focus ? state.focusCardExpanded : state.expandedTaskId === task.id,
+    state,
+    onExpandToggle: focus ? async () => {
+      state.focusCardExpanded = !state.focusCardExpanded;
+      await renderTaskList();
+    } : () => toggleExpanded(task.id),
+    onTaskReload: () => reloadTasks(),
+  });
+  if (focus) card.classList.add('tasks-focus-card');
+  return card;
+}
+
+function renderPreparedTaskList(scroll) {
   scroll.innerHTML = '';
   if (state.layoutMode === 'focus') {
-    await renderFocusView(scroll);
+    renderFocusView(scroll);
     recordCurrentTaskView();
     return;
   }
@@ -493,17 +655,6 @@ async function renderTaskList({ allowDirtyTaskId = null } = {}) {
     scroll.appendChild(el('div', { class: 'tasks-empty', text: 'No tasks yet. Click "+ New task" to add one.' }));
     return;
   }
-  // Preload checkboxes for collapsed cards so the layout sees final
-  // card heights before first paint.
-  for (const task of state.tasks) {
-    if (state.expandedTaskId !== task.id) {
-      try { await loadCheckboxes(task.id); } catch { /* renderCard will retry */ }
-      if (state.collapsedLinks.enabled) {
-        try { await loadTaskLinks(task.id); } catch { /* renderCard will retry */ }
-      }
-    }
-  }
-
   if (state.layoutMode === 'two-col') {
     // Two flex columns: distribute cards to the shorter column for
     // tight packing (no large gaps under short cards like CSS grid).
@@ -513,25 +664,14 @@ async function renderTaskList({ allowDirtyTaskId = null } = {}) {
     scroll.appendChild(right);
 
     for (const task of state.tasks) {
-      const card = renderCard(task, {
-        expanded: state.expandedTaskId === task.id,
-        state,
-        onExpandToggle: () => toggleExpanded(task.id),
-        onTaskReload: () => reloadTasks(),
-      });
+      const card = renderTaskViewCard(task);
       // Append to the shorter column
       (left.getBoundingClientRect().height <= right.getBoundingClientRect().height
         ? left : right).appendChild(card);
     }
   } else {
     for (const task of state.tasks) {
-      const card = renderCard(task, {
-        expanded: state.expandedTaskId === task.id,
-        state,
-        onExpandToggle: () => toggleExpanded(task.id),
-        onTaskReload: () => reloadTasks(),
-      });
-      scroll.appendChild(card);
+      scroll.appendChild(renderTaskViewCard(task));
     }
   }
   recordCurrentTaskView();
@@ -558,7 +698,7 @@ function synchronizeTaskModels() {
   if (state.selectedTask) state.selectedTask = taskModel(state.selectedTask.id, state.selectedTask);
 }
 
-async function renderFocusView(scroll) {
+function renderFocusView(scroll) {
   ensureFocusSelection();
 
   const shell = el('div', { class: 'tasks-focus-shell' });
@@ -569,7 +709,7 @@ async function renderFocusView(scroll) {
   scroll.appendChild(shell);
 
   renderFocusLeftPane(left);
-  await renderFocusRightPane(right);
+  renderFocusRightPane(right);
 }
 
 function findTaskById(id) {
@@ -673,7 +813,7 @@ function renderFocusRow(task) {
   return row;
 }
 
-async function renderFocusRightPane(right) {
+function renderFocusRightPane(right) {
   const selected = findTaskById(state.expandedTaskId);
   if (!selected) {
     const text = state.tasks.length
@@ -696,21 +836,7 @@ async function renderFocusRightPane(right) {
     banner.appendChild(showBtn);
     right.appendChild(banner);
   }
-  if (!state.focusCardExpanded && state.collapsedLinks.enabled) {
-    try { await loadTaskLinks(selected.id); } catch { /* renderCard will retry */ }
-  }
-
-  const card = renderCard(selected, {
-    expanded: state.focusCardExpanded,
-    state,
-    onExpandToggle: async () => {
-      state.focusCardExpanded = !state.focusCardExpanded;
-      await renderTaskList();
-    },
-    onTaskReload: async () => reloadTasks(),
-  });
-  card.classList.add('tasks-focus-card');
-  right.appendChild(card);
+  right.appendChild(renderTaskViewCard(selected, true));
 }
 
 async function showSelectedTaskInList(task) {

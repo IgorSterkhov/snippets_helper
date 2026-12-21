@@ -11,6 +11,10 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(unix)]
+#[path = "ipc_pressure_tests.rs"]
+mod pressure;
+
 async fn send(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) {
     io.write_u32(bytes.len() as u32).await.unwrap();
     io.write_all(bytes).await.unwrap();
@@ -53,7 +57,10 @@ async fn challenge(
     let response = bytes_reply(stream).await;
     assert_eq!(response.len(), 64);
     let (nonce, server_proof) = response.split_at(32);
-    assert_eq!(server_proof, proof(token, b"server\0", client, nonce));
+    assert!(
+        server_proof == proof(token, b"server\0", client, nonce),
+        "invalid server proof"
+    );
     proof(token, b"client\0", client, nonce)
 }
 
@@ -693,4 +700,336 @@ async fn mcp_built_bridge_codex_app_server_read_isolated() {
     })
     .await
     .expect("isolated Codex MCP QA timed out");
+}
+
+struct WriteFixture {
+    db: Arc<DbState>,
+    runtime: super::runtime::Runtime,
+    nonce: uuid::Uuid,
+    visible: String,
+    hidden: String,
+    token: String,
+    address: String,
+    events: tokio::sync::mpsc::UnboundedReceiver<super::dispatch::CommittedChange>,
+    // Drop the runtime and DB handles before removing the Windows directory.
+    root: tempfile::TempDir,
+}
+
+impl WriteFixture {
+    async fn new() -> Self {
+        Self::new_at(tempfile::tempdir().unwrap(), None).await
+    }
+
+    async fn new_at(root: tempfile::TempDir, derived_key: Option<[u8; 32]>) -> Self {
+        use super::runtime::{Runtime, SettingsInput};
+        use crate::db::{queries, run_migrations};
+        let path = root.path().canonicalize().unwrap();
+        let database = path.join("profile.db");
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        if derived_key.is_some() {
+            let actual: String = conn.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'", [], |row| row.get(0),
+            ).unwrap();
+            assert!(std::path::Path::new(&actual).canonicalize().unwrap() == database);
+        }
+        run_migrations(&conn).unwrap();
+        let nonce = uuid::Uuid::new_v4();
+        let folder = queries::create_note_folder(&conn, "Allowed QA folder", 0, None).unwrap();
+        let private = queries::create_note_folder(&conn, "Private QA folder", 0, None).unwrap();
+        let visible = queries::create_note(&conn, folder.id.unwrap(), &format!("Unicode QA note {nonce}"), "Разрешённая заметка 🧪").unwrap().uuid;
+        let hidden = queries::create_note(&conn, private.id.unwrap(), "Private QA note", "never expose this private fixture").unwrap().uuid;
+        let db = Arc::new(DbState::new(conn));
+        let runtime = Runtime::new(db.clone(), Some(path.join(format!("qa-{}", &nonce.simple().to_string()[..12]))));
+        runtime.begin_write_review();
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let observed = db.clone();
+        runtime.set_commit_hook(Arc::new(move |change| {
+            // Prove publication is outside the writer's DB lock and follows
+            // durable history, for undo as well as native IPC.
+            let conn = observed.0.try_lock().expect("post-commit hook ran under the DB lock");
+            let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_operations WHERE operation_id=?1)",
+                [&change.operation_id], |r| r.get(0)).unwrap();
+            assert!(exists);
+            sender.send(change).unwrap();
+        }));
+        let settings = || SettingsInput { enabled: true, modules: vec!["notes".into(), "tasks".into(), "snippets".into()], note_folder_uuids: vec![folder.uuid.clone()] };
+        runtime.configure(settings()).await.unwrap();
+        let host = hostname::get().unwrap();
+        let view = runtime.view(&host.to_string_lossy()).await.unwrap();
+        let issued = runtime.rotate_write(&view.status.write_review.unwrap(), settings()).await.unwrap();
+        let token = if let Some(key) = derived_key {
+            assert_eq!(db.lock_recover().execute(
+                "UPDATE agent_mcp_access SET secret_hash=?1 WHERE singleton=1 AND enabled=1",
+                rusqlite::params![&key[..]],
+            ).unwrap(), 1);
+            String::new() // The controller alone knows the preimage.
+        } else {
+            issued.token
+        };
+        Self { root, db, runtime, nonce, visible, hidden, token, address: issued.status.endpoint.unwrap(), events }
+    }
+
+    fn visible_target(&self) -> super::RecordRef {
+        super::RecordRef { kind: super::RecordKind::Note, uuid: self.visible.clone() }
+    }
+}
+
+#[cfg(windows)]
+fn checked_wsl_write_root() -> (std::path::PathBuf, std::fs::File) {
+    use std::{io::Read, os::windows::ffi::OsStrExt, path::{Component, Path, PathBuf, Prefix}};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+
+    let path = PathBuf::from(std::env::var_os("KH_WSL_QA_ROOT").expect("no agreed Windows QA root"));
+    let id = std::env::var("KH_WSL_QA_ROOT_ID").expect("no QA root challenge");
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert!(path.file_name().and_then(|name| name.to_str()) == Some(&format!("kh-wsl-qa-{id}")));
+    assert!(path.is_absolute() && matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))));
+    for var in ["TEMP", "TMP"] {
+        assert!(std::env::var_os(var).is_some_and(|p| Path::new(&p) == path), "QA TEMP/TMP mismatch");
+    }
+    super::private_fs::no_links(&path).expect("QA root has aliases or is absent");
+    let canonical = path.canonicalize().expect("QA root could not be resolved");
+    let plain = canonical.to_str().and_then(|p| p.strip_prefix(r"\\?\"));
+    assert!(plain.zip(path.to_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)), "QA root alias");
+    assert!(std::env::temp_dir().canonicalize().unwrap() == canonical, "Windows temporary path mismatch");
+
+    let drive: Vec<u16> = canonical.ancestors().last().unwrap().as_os_str().encode_wide().chain([0]).collect();
+    let mut format = [0u16; 16];
+    // SAFETY: drive is NUL terminated; format is the only requested output.
+    assert_eq!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 3 /* DRIVE_FIXED */);
+    assert_ne!(unsafe { GetVolumeInformationW(drive.as_ptr(), std::ptr::null_mut(), 0,
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), format.as_mut_ptr(),
+        format.len() as u32) }, 0);
+    assert!(format[..5] == [78, 84, 70, 83, 0], "QA root is not NTFS");
+
+    // Never call a create-capable helper on the unverified input. This
+    // handle pins the existing root and validates its owner and DACL.
+    assert!(canonical.is_dir());
+    let guard = super::private_fs::open_private_directory(&canonical).expect("QA root ACL is not private");
+    let marker = super::private_fs::open_backup_file(&canonical.join(".kh-wsl-qa-root"), 1)
+        .expect("invalid QA root identity file");
+    let mut challenge = Vec::new();
+    marker.as_file().take(33).read_to_end(&mut challenge).unwrap();
+    assert!(challenge == id.as_bytes(), "Windows QA root identity mismatch");
+    (canonical, guard)
+}
+
+/// No configuration or user profiles are opened; only the staged isolated
+/// controller can complete this test by saving exactly one allowed edit.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires the staged QA controller and its verified private NTFS root"]
+async fn mcp_wsl_disposable_write_fixture() {
+    use std::{io::{Read, Write}, os::windows::io::AsRawHandle, path::{Component, Path}};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle()] {
+        // SAFETY: the stdio handles are borrowed, not closed or retained.
+        assert_eq!(unsafe { GetFileType(handle.cast()) }, FILE_TYPE_PIPE);
+    }
+    let (key_tx, key_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut digest = [0; 32];
+        if input.read_exact(&mut digest).is_ok() && key_tx.send(digest).is_ok() {
+            let _ = stop_tx.send(input.read(&mut [0; 1]));
+        }
+    });
+    let digest = timeout(Duration::from_secs(10), key_rx).await.unwrap().expect("expected private digest");
+    let (root, actual, _guard) = match std::panic::catch_unwind(|| {
+        let (workspace, guard) = checked_wsl_write_root();
+        let root = tempfile::Builder::new().prefix("profile-").tempdir_in(&workspace).unwrap();
+        let actual = root.path().canonicalize().unwrap();
+        assert!(actual.parent() == Some(workspace.as_path()));
+        super::private_fs::no_links(&actual).expect("fixture profile is redirected");
+        (root, actual, guard)
+    }) {
+        Ok(isolated) => isolated,
+        Err(_) => {
+            println!("KH_WSL_WRITE_BLOCKED_ISOLATION");
+            std::io::stdout().flush().unwrap();
+            panic!("QA isolation could not be established before database creation");
+        }
+    };
+
+    let mut f = timeout(Duration::from_secs(10), WriteFixture::new_at(root, Some(digest))).await.unwrap();
+    let visible = f.visible_target();
+    let hidden = super::RecordRef { kind: super::RecordKind::Note, uuid: f.hidden.clone() };
+    let (baseline, private) = {
+        let conn = f.db.lock_recover();
+        (super::get_record(&conn, &visible).unwrap(), super::get_record(&conn, &hidden).unwrap())
+    };
+    println!("KH_WSL_WRITE_FIXTURE {}", json!({
+        "endpoint":f.address, "shown":f.visible, "hidden":f.hidden, "nonce":f.nonce,
+    }));
+    std::io::stdout().flush().unwrap();
+    let ended = timeout(Duration::from_secs(150), stop_rx).await;
+    if !matches!(ended, Ok(Ok(Ok(0)))) {
+        f.runtime.stop().await;
+        if matches!(ended, Ok(Ok(Ok(1)))) {
+            println!("KH_WSL_WRITE_REJECTED_EXTRA_INPUT");
+            std::io::stdout().flush().unwrap();
+        }
+        panic!("QA controller did not close its pipe cleanly");
+    }
+    f.runtime.revoke().await.unwrap();
+
+    let change = f.events.try_recv().expect("ready fixture did not receive an accepted write");
+    assert_eq!(change.targets, [visible.clone()]);
+    assert!(f.events.try_recv().is_err(), "replay or denial published a second operation");
+    {
+        let conn = f.db.lock_recover();
+        let mut edited = baseline.fields.clone();
+        edited["content"] = json!("WSL QA edit 🧪");
+        assert!(super::get_record(&conn, &visible).unwrap().fields == edited);
+        assert!(super::get_record(&conn, &hidden).unwrap().fields == private.fields);
+        let history = super::list_history(&conn, None, None).unwrap();
+        assert_eq!(history.entries.len(), 1);
+        let detail: Value = serde_json::from_str(&super::journal::detail(&conn, &change.operation_id).unwrap()).unwrap();
+        assert!(detail["revisions"][0]["before"]["fields"]["content"] == baseline.fields["content"]);
+        assert!(detail["revisions"][0]["current"]["fields"]["content"] == edited["content"]);
+
+        let (directory, filename): (String, String) = conn.query_row(
+            "SELECT directory,filename FROM agent_backups", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        let count: u64 = conn.query_row("SELECT count(*) FROM agent_backups", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert!(Path::new(&directory) == actual.join("agent-backups"));
+        assert!(matches!(Path::new(&filename).components().collect::<Vec<_>>().as_slice(), [Component::Normal(_)]));
+        let backup_path = actual.join("agent-backups").join(filename);
+        super::private_fs::no_links(&backup_path).unwrap();
+        let _backup_guard = super::private_fs::open_backup_file(&backup_path, 1).unwrap();
+        let backup = rusqlite::Connection::open_with_flags(backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(super::get_record(&backup, &visible).unwrap().fields == baseline.fields);
+        assert!(super::list_history(&backup, None, None).unwrap().entries.is_empty());
+    }
+    f.runtime.undo(change.operation_id, Some(visible.clone())).await.unwrap();
+    assert_eq!(f.events.try_recv().unwrap().targets, [visible.clone()]);
+    assert!(f.events.try_recv().is_err());
+    {
+        let conn = f.db.lock_recover();
+        assert!(super::get_record(&conn, &visible).unwrap().fields == baseline.fields);
+        assert_eq!(super::list_history(&conn, None, None).unwrap().entries.len(), 2);
+    }
+    f.runtime.stop().await;
+    drop(f);
+    assert!(!actual.exists(), "fixture profile was not cleaned up");
+    println!("KH_WSL_WRITE_VERIFIED");
+}
+
+#[tokio::test]
+async fn mcp_trusted_ipc_disconnect_still_dispatches_fresh_commit_and_undo() {
+    use super::{dispatch::{sync_once, SyncState}, journal};
+    timeout(Duration::from_secs(15), async {
+        let mut f = WriteFixture::new().await;
+        #[cfg(unix)]
+        let mut io = UnixStream::connect(&f.address).await.unwrap();
+        #[cfg(windows)]
+        let mut io = tokio::net::windows::named_pipe::ClientOptions::new().open(&f.address).unwrap();
+        let proof = challenge(&mut io, &f.token, &[42; 32]).await;
+        send(&mut io, &proof).await;
+        assert!(reply(&mut io).await.is_none());
+        request(&mut io, 1, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"qa","version":"1"}})).await;
+        send(&mut io, br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        assert!(reply(&mut io).await.is_none());
+        let tools = request(&mut io, 2, "tools/list", json!({})).await;
+        let tool_names: Vec<_> = tools["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(tool_names.len(), 5);
+        assert!(tool_names.contains(&"apply_changes"));
+        let target = f.visible_target();
+        let baseline = super::get_record(&f.db.lock_recover(), &target).unwrap();
+        let params = json!({"name":"apply_changes","arguments":{"request_id":uuid::Uuid::new_v4(),"label":"QA",
+            "mutations":[{"target":target,"create":false,"expected_revision":baseline.revision,"fields":{"content":"Edited 🧪"}}]}});
+        let frame = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":params});
+        send(&mut io, frame.to_string().as_bytes()).await;
+        // Abandon the response but not the complete accepted request.
+        drop(io);
+        let commit = f.events.recv().await.unwrap();
+        assert_eq!(commit.targets, [target.clone()]);
+        assert_eq!(sync_once(&f.db, "fixture-no-sync", || panic!("no pull attempted")).await, SyncState::Pending);
+        {
+            let mut conn = f.db.lock_recover();
+            assert_eq!(journal::unread_count(&conn).unwrap(), 1);
+            let detail: Value = serde_json::from_str(&journal::detail(&conn, &commit.operation_id).unwrap()).unwrap();
+            assert_eq!(detail["operation"]["sync_status"], "pending");
+            let revision = &detail["revisions"][0];
+            assert_eq!(revision["undo_status"], "available");
+            assert_eq!(revision["before"]["fields"]["content"], "Разрешённая заметка 🧪");
+            assert_eq!(revision["current"]["fields"]["content"], "Edited 🧪");
+            assert!(revision["current"].get("owner").is_none());
+            assert_eq!(journal::mark_seen(&mut conn, detail["operation"]["sequence"].as_i64().unwrap()).unwrap(), 0);
+        }
+        let undone: Value = serde_json::from_str(&f.runtime.undo(commit.operation_id.clone(), Some(target.clone())).await.unwrap()).unwrap();
+        let undo_event = f.events.recv().await.unwrap();
+        assert_eq!(undone["operation_id"], undo_event.operation_id);
+        assert_eq!(undo_event.targets, [target.clone()]);
+        assert_eq!(super::get_record(&f.db.lock_recover(), &target).unwrap().fields, baseline.fields);
+        assert_eq!(f.runtime.undo(undo_event.operation_id, None).await.unwrap_err().code, "already_undone");
+        assert!(f.events.try_recv().is_err());
+        let reopened = rusqlite::Connection::open(f.root.path().join("profile.db")).unwrap();
+        assert_eq!(journal::unread_count(&reopened).unwrap(), 0);
+        f.runtime.stop().await;
+    }).await.expect("isolated trusted IPC verification timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires absolute KEYBOARD_HELPER_QA_BRIDGE, KEYBOARD_HELPER_QA_CODEX and KEYBOARD_HELPER_QA_PYTHON paths"]
+async fn mcp_built_bridge_codex_app_server_trusted_writes_isolated() {
+    use std::process::Stdio;
+    timeout(Duration::from_secs(95), async {
+        let mut f = WriteFixture::new().await;
+        let codex = qa_executable("KEYBOARD_HELPER_QA_CODEX");
+        let bridge = qa_executable("KEYBOARD_HELPER_QA_BRIDGE");
+        let python = qa_executable("KEYBOARD_HELPER_QA_PYTHON");
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts");
+        let profile: String = f.db.lock_recover().query_row("SELECT profile_uuid FROM agent_local_profile", [], |r| r.get(0)).unwrap();
+        let mut process = tokio::process::Command::new(python);
+        process.current_dir(scripts).args(["-B", "-c", "from mcp_codex_smoke import _native_write_fixture; _native_write_fixture()"])
+            .env_clear().env("KEYBOARD_HELPER_MCP_TOKEN", &f.token).env("PYTHONUTF8", "1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        for name in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(name) { process.env(name, value); }
+        }
+        let mut child = process.spawn().expect("Codex trusted write QA driver failed to start");
+        let mut input = child.stdin.take().unwrap();
+        let fixture = json!({"codex":codex,"bridge":bridge,"profile":profile,"endpoint":f.address,
+            "visible":f.visible,"hidden":f.hidden,"nonce":f.nonce});
+        input.write_all(fixture.to_string().as_bytes()).await.unwrap();
+        input.write_all(b"\n").await.unwrap();
+        drop(input);
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "Codex trusted write QA failed");
+        assert!(output.stderr.is_empty(), "Codex write QA emitted unexpected diagnostics");
+        assert!(String::from_utf8_lossy(&output.stdout).trim() == "CODEX MCP WRITE QA: PASS (direct calls; isolated profile; no model turn)");
+
+        let first = f.events.try_recv().expect("fresh create/edit did not dispatch");
+        let second = f.events.try_recv().expect("fresh follow-up did not dispatch");
+        assert_ne!(first.operation_id, second.operation_id);
+        assert_eq!(first.targets.len(), 6);
+        assert_eq!(second.targets.len(), 5);
+        assert!(f.events.try_recv().is_err(), "retry or rejection dispatched a commit");
+        let details = super::journal::detail(&f.db.lock_recover(), &first.operation_id).unwrap();
+        assert!(!details.contains(&f.token));
+        let visible = f.visible_target();
+        assert_eq!(super::get_record(&f.db.lock_recover(), &visible).unwrap().fields["content"], "Новое содержимое 🧪");
+        let conflict = f.runtime.undo(first.operation_id.clone(), None).await.unwrap_err();
+        assert_eq!(conflict.code, "conflict");
+        assert_eq!(super::get_record(&f.db.lock_recover(), &visible).unwrap().fields["content"], "Новое содержимое 🧪");
+        assert!(f.events.try_recv().is_err());
+        f.runtime.undo(first.operation_id, Some(visible.clone())).await.unwrap();
+        assert_eq!(f.events.try_recv().unwrap().targets, [visible.clone()]);
+        assert_eq!(super::get_record(&f.db.lock_recover(), &visible).unwrap().fields["content"], "Разрешённая заметка 🧪");
+        {
+            let conn = f.db.lock_recover();
+            assert_eq!(super::list_history(&conn, None, None).unwrap().entries.len(), 3);
+            let (count, filename): (i64, String) = conn.query_row("SELECT count(*),filename FROM agent_backups", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(count, 1);
+            let backup = rusqlite::Connection::open_with_flags(f.root.path().join("agent-backups").join(filename), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(super::get_record(&backup, &visible).unwrap().fields["content"], "Разрешённая заметка 🧪");
+            assert!(super::list_history(&backup, None, None).unwrap().entries.is_empty());
+        }
+        f.runtime.stop().await;
+    }).await.expect("isolated Codex trusted write QA timed out");
 }

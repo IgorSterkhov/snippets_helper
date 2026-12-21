@@ -44,6 +44,7 @@ pub fn reorder_pinned_shortcuts(state: State<DbState>, ids: Vec<i64>, expected_r
 #[tauri::command]
 pub async fn open_link_window(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
     use tauri::{Manager, WebviewWindowBuilder, WebviewUrl};
+    let parsed_url = crate::clipboard::external_url(&url, true)?;
 
     // Generate unique window label
     let label = format!("link_{}", url.len() % 1000);
@@ -54,11 +55,11 @@ pub async fn open_link_window(app: tauri::AppHandle, url: String, title: String)
         return Ok(());
     }
 
-    let parsed_url: tauri::Url = url.parse().map_err(|e| format!("{e}"))?;
-
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
         .inner_size(1024.0, 768.0)
+        .on_navigation(|url| crate::clipboard::external_url(url.as_str(), true).is_ok())
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()
         .map_err(|e| format!("{e}"))?;
 
@@ -290,9 +291,126 @@ pub fn read_obsidian_note(state: State<DbState>, note_path: String) -> Result<St
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     if base.is_empty() { return Err("Obsidian path not configured".into()); }
+    drop(conn);
 
-    let full_path = std::path::Path::new(&base).join(&note_path);
-    std::fs::read_to_string(&full_path).map_err(|e| format!("Cannot read note: {}", e))
+    read_vault_note(std::path::Path::new(&base), &note_path)
+}
+
+fn read_vault_note(base: &std::path::Path, note_path: &str) -> Result<String, String> {
+    use std::{fs, io::Read};
+
+    // Stored/synced paths must obey the same rules on both platforms. A
+    // colon can denote a drive or alternate stream; backslashes can root or
+    // escape the path on Windows even when it was stored on another OS.
+    let relative = note_path.replace('\\', "/");
+    if relative.is_empty() || relative.starts_with('/') || relative.contains(':') ||
+        relative.split('/').any(|part| part == "..") {
+        return Err("Expected a relative Obsidian note path".into());
+    }
+    let read_error = |e| format!("Cannot read note: {e}");
+    let base = base.canonicalize().map_err(read_error)?;
+    let path = base.join(relative).canonicalize().map_err(read_error)?;
+    if !path.starts_with(&base) || !path.metadata().map_err(read_error)?.is_file() {
+        return Err("Expected a regular note file inside the configured Obsidian vaults".into());
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() || !single_note_link(&file, &metadata).map_err(read_error)? {
+        return Err("The Obsidian note is not a regular file with one link".into());
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(read_error)?;
+    Ok(content)
+}
+
+#[cfg(unix)]
+fn single_note_link(_: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(metadata.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn single_note_link(file: &std::fs::File, _: &std::fs::Metadata) -> std::io::Result<bool> {
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the live file handle and out pointer are valid; the structure
+    // is initialized by Windows only when the call succeeds.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
+}
+
+#[cfg(test)]
+mod vault_read_tests {
+    use super::read_vault_note;
+    use std::{fs, path::PathBuf};
+
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("vaults");
+        let folder = base.join("Vault/Folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Заметка 📝.md"), "owner note").unwrap();
+        fs::create_dir(root.path().join("vaults-other")).unwrap();
+        fs::write(root.path().join("vaults-other/fixture.md"), "synthetic sibling").unwrap();
+        (root, base)
+    }
+
+    #[test]
+    fn obsidian_vault_read_requires_portable_relative_paths() {
+        let (root, base) = fixture();
+        assert_eq!(read_vault_note(&base, "Vault/Folder/Заметка 📝.md").unwrap(), "owner note");
+        assert_eq!(read_vault_note(&base, r"Vault\Folder\Заметка 📝.md").unwrap(), "owner note");
+        let sibling = root.path().join("vaults-other/fixture.md");
+        for path in [sibling.to_str().unwrap(), "../vaults-other/fixture.md", "Vault/../Vault/Folder/Заметка 📝.md"] {
+            assert!(read_vault_note(&base, path).is_err(), "non-relative or parent path was accepted");
+        }
+        #[cfg(not(windows))]
+        {
+            // These are legal Unix filenames, not portable vault-relative paths.
+            for path in ["C:drive.md", "C:/drive.md", "\\\\server\\share\\note.md", "Vault/Folder/Note.md:stream"] {
+                let full = base.join(path);
+                fs::create_dir_all(full.parent().unwrap()).unwrap();
+                fs::write(full, "synthetic note").unwrap();
+                assert!(read_vault_note(&base, path).is_err(), "nonportable path was accepted: {path}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obsidian_vault_read_rejects_symlink_to_sibling_tree() {
+        let (root, base) = fixture();
+        let linked = base.join("Vault/linked");
+        std::os::unix::fs::symlink(root.path().join("vaults-other"), &linked).unwrap();
+        assert!(read_vault_note(&base, "Vault/linked/fixture.md").is_err());
+        let inner = base.join("Vault/Folder/Заметка 📝.md");
+        std::os::unix::fs::symlink(inner, base.join("Vault/inside.md")).unwrap();
+        assert_eq!(read_vault_note(&base, "Vault/inside.md").unwrap(), "owner note");
+    }
+
+    #[test]
+    fn obsidian_vault_read_rejects_ambiguous_hard_link() {
+        let (root, base) = fixture();
+        fs::hard_link(root.path().join("vaults-other/fixture.md"), base.join("Vault/alias.md")).unwrap();
+        assert!(read_vault_note(&base, "Vault/alias.md").is_err());
+    }
 }
 
 /// Link an existing note to a snippet (set obsidian_note field)

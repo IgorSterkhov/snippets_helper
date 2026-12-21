@@ -16,6 +16,107 @@ fn config(enabled: bool) -> SettingsInput {
 }
 
 #[tokio::test]
+async fn trusted_write_review_rejects_stale_scopes_and_rotates_to_a_new_key() {
+    use super::{permissions, protocol::Peer};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("mcp");
+    let db = Arc::new(DbState::new(init_test_db()));
+    let runtime = Runtime::new(db.clone(), Some(dir.clone()));
+    runtime.begin_write_review();
+    runtime.configure(config(true)).await.unwrap();
+    let read = runtime.rotate().await.unwrap().token;
+    let host = hostname::get().unwrap();
+    let review = || async {
+        runtime.view(&host.to_string_lossy()).await.unwrap().status.write_review.unwrap()
+    };
+    let ticket = review().await;
+    assert_eq!(runtime.rotate_write(&ticket, config(true)).await.err().unwrap().code, "unavailable");
+    runtime.set_commit_hook(Arc::new(|_| panic!("settings did not commit content")));
+    let ticket = review().await;
+    runtime.configure(config(false)).await.unwrap();
+    runtime.configure(config(true)).await.unwrap();
+    assert_eq!(runtime.rotate_write(&ticket, config(true)).await.err().unwrap().code, "review_changed");
+    let ticket = review().await;
+    let new = runtime.rotate_write(&ticket, config(true)).await.unwrap().token;
+    assert_ne!(new, read);
+    assert!(Peer::authenticate(&db, &read).is_err());
+    {
+        let conn = db.lock_recover();
+        let session = permissions::authenticate(&conn, &new).unwrap();
+        assert!(permissions::trusted_writes_allowed(&conn, &session));
+    }
+    runtime.stop().await;
+    let reopened = Runtime::new(db.clone(), Some(dir));
+    assert!(!reopened.reconcile().await.unwrap().trusted_writes_enabled);
+    reopened.set_commit_hook(Arc::new(|_| panic!("startup did not commit content")));
+    assert!(reopened.reconcile().await.unwrap().trusted_writes_enabled);
+    let rotated = reopened.rotate().await.unwrap().token;
+    assert!(!reopened.status().await.unwrap().trusted_writes_enabled);
+    assert!(Peer::authenticate(&db, &new).is_err());
+    assert!(Peer::authenticate(&db, &rotated).is_ok());
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn trusted_write_review_detects_folder_rename_and_scope_save_revokes_the_grant() {
+    use super::{permissions, ui};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("mcp");
+    let db = Arc::new(DbState::new(init_test_db()));
+    let folder = crate::db::queries::create_note_folder(&db.lock_recover(), "Старое 📝", 0, None).unwrap();
+    let runtime = Runtime::new(db.clone(), Some(dir));
+    runtime.begin_write_review();
+    runtime.set_commit_hook(Arc::new(|_| panic!("settings did not commit content")));
+    let settings = || SettingsInput { enabled: true, modules: vec!["notes".into()], note_folder_uuids: vec![folder.uuid.clone()] };
+    runtime.configure(settings()).await.unwrap();
+    let host = hostname::get().unwrap();
+    let first = runtime.view(&host.to_string_lossy()).await.unwrap().status.write_review.unwrap();
+    db.lock_recover().execute("UPDATE note_folders SET name='Новое 📁' WHERE uuid=?1", [&folder.uuid]).unwrap();
+    assert_eq!(runtime.rotate_write(&first, settings()).await.err().unwrap().code, "review_changed");
+    assert!(!ui::trusted_writes_enabled(&db.lock_recover()).unwrap());
+    let next = runtime.view(&host.to_string_lossy()).await.unwrap().status.write_review.unwrap();
+    let token = runtime.rotate_write(&next, settings()).await.unwrap().token;
+    assert!(runtime.configure(settings()).await.unwrap().trusted_writes_enabled);
+    let status = runtime.configure(config(true)).await.unwrap();
+    assert!(!status.has_credential && !status.trusted_writes_enabled);
+    assert!(permissions::authenticate(&db.lock_recover(), &token).is_err());
+    assert!(!ui::trusted_writes_enabled(&db.lock_recover()).unwrap());
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn trusted_write_review_retires_when_its_dedicated_window_closes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("mcp");
+    let db = Arc::new(DbState::new(init_test_db()));
+    let runtime = Runtime::new(db.clone(), Some(dir));
+    let first_window = runtime.begin_write_review();
+    runtime.set_commit_hook(Arc::new(|_| panic!("settings did not commit content")));
+    runtime.configure(config(true)).await.unwrap();
+    let read = runtime.rotate().await.unwrap().token;
+    let review = || async {
+        let host = hostname::get().unwrap();
+        runtime.view(&host.to_string_lossy()).await.unwrap().status.write_review.unwrap()
+    };
+    let first = review().await;
+    assert_eq!(first, review().await);
+    runtime.retire_write_review(first_window);
+    assert_eq!(runtime.rotate_write(&first, config(true)).await.err().unwrap().code, "review_changed");
+    let host = hostname::get().unwrap();
+    assert!(runtime.view(&host.to_string_lossy()).await.unwrap().status.write_review.is_none());
+    let reopened_window = runtime.begin_write_review();
+    let reopened = review().await;
+    assert_ne!(first, reopened);
+    assert_eq!(runtime.rotate_write(&first, config(true)).await.err().unwrap().code, "review_changed");
+    assert!(super::permissions::authenticate(&db.lock_recover(), &read).is_ok());
+    // The old instance can report Destroyed after the replacement opened.
+    runtime.retire_write_review(first_window);
+    assert!(runtime.rotate_write(&reopened, config(true)).await.unwrap().status.trusted_writes_enabled);
+    runtime.retire_write_review(reopened_window);
+    runtime.stop().await;
+}
+
+#[tokio::test]
 async fn interim_repair_secondary_instance_cannot_change_primary_access() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap().join("mcp");

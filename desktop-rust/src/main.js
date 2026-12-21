@@ -1,9 +1,10 @@
 import { TabContainer } from './components/tab-container.js';
 import { call } from './tauri-api.js';
 import { openSettingsModal, checkFirstRun } from './tabs/settings.js';
-import { createStatusBar, doSync, checkUpdateStatus, checkFrontendUpdateStatus, startFrontendUpdateWatcher } from './components/status-bar.js';
+import { createStatusBar, refreshAgentUnread, doSync, checkUpdateStatus, checkFrontendUpdateStatus, startFrontendUpdateWatcher } from './components/status-bar.js';
 import { showToast } from './components/toast.js';
 import { installViewHistory } from './components/view-history.js';
+import { installAgentEvents } from './components/agent-events.js';
 
 const TABS = [
   { id: 'shortcuts', label: 'Shortcuts', icon: '\u{1F3F7}\u{FE0F}', loader: (el) => import('./tabs/shortcuts.js').then(m => m.init(el)) },
@@ -173,6 +174,7 @@ async function mountStandaloneModule(app, request) {
 
   try {
     await request.tab.loader(panel);
+    installAgentEvents();
     installStandaloneObjectListener();
     if (request.target) {
       dispatchStandaloneTarget(request.target);
@@ -272,6 +274,7 @@ async function main() {
 
   // Status bar (bottom of window)
   createStatusBar();
+  installAgentEvents({ refreshUnread: refreshAgentUnread });
 
   // Apply global font size
   try {

@@ -17,6 +17,7 @@ import {
   errorMessage,
   expectedRevision,
   expectedRevisions,
+  queueContentRefresh,
   readContentSnapshot,
 } from '../content-revisions.js';
 
@@ -39,6 +40,7 @@ let expandedNoteIdx = null;
 let expandMultiplier = 4;
 let aiNoteListenerInstalled = false;
 let noteContentListenerInstalled = false;
+let noteRefreshQueue = { session: -1 };
 let activeFolderDrag = null;
 let activeFolderPaneResize = null;
 let activeFolderContextMenu = null;
@@ -1000,50 +1002,91 @@ function installAiNoteListener() {
 function installNoteContentListener() {
   if (noteContentListenerInstalled) return;
   noteContentListenerInstalled = true;
-  const refresh = async () => {
+  const refresh = async (event) => {
     if (!root) return;
     const editor = editingNote;
-    if (editor && isNoteDirty()) {
-      noteConflictMessage = 'This note changed elsewhere. Your draft is still open; save will check the original revision.';
-      showNoteConflict(noteConflictMessage);
+    const targets = event.detail?.targets;
+    const broad = event.detail?.agentSync === true;
+    const native = broad || Array.isArray(targets);
+    if (!broad && Array.isArray(targets) && !targets.some(target => target.kind === 'note')) return;
+    if (editor && native && (!editor.uuid ||
+        (!broad && !targets.some(target => target.kind === 'note' && target.uuid === editor.uuid)))) {
+      await loadNotes();
+      await loadPinnedNotes();
       return;
     }
     if (editor) {
       const session = noteEditorSession;
-      let snapshot;
-      try {
-        snapshot = await readContentSnapshot('note', editor);
-      } catch (err) {
-        if (noteEditorSession === session && editingNote === editor) {
-          showNoteConflict('Failed to refresh this note: ' + errorMessage(err));
-        }
-        return;
-      }
-      if (noteEditorSession !== session || editingNote !== editor) return;
-      if (isNoteDirty()) {
-        showNoteConflict('This note changed elsewhere. Your draft is still open; save will check the original revision.');
-        return;
-      }
-      editingNote = { ...snapshot.model };
-      editingNoteBaseline = baselineFromSnapshot(snapshot);
-      noteConflictMessage = '';
-      notes = notes.map(note => Number(note.id) === Number(snapshot.model.id) ? snapshot.model : note);
-      renderEditor();
-      await loadPinnedNotes();
-      return;
+      if (noteRefreshQueue.session !== session) noteRefreshQueue = { session };
+      return queueContentRefresh(noteRefreshQueue, () => refreshEditor(session, native));
     }
     await loadNotes();
     await loadPinnedNotes();
   };
+  const refreshEditor = async (session, native) => {
+    const editor = editingNote;
+    if (session !== noteEditorSession || !editor) return;
+    if (isNoteDirty() && !native) {
+      showNoteConflict('This note changed elsewhere. Your draft is still open; save will check the original revision.');
+      return;
+    }
+    let snapshot;
+    try {
+      // Native events carry UUIDs; reading by UUID also yields a definitive
+      // not_found if sync purged the undo tombstone before this window read it.
+      snapshot = await readContentSnapshot('note', native ? { uuid: editor.uuid } : editor);
+    } catch (err) {
+      if (noteEditorSession !== session || editingNote !== editor) return;
+      if (['deleted', 'not_found'].includes(err?.code)) {
+        const listed = await loadNotes();
+        if (noteEditorSession !== session || editingNote !== editor) return;
+        if (listed && !notes.some(note => note.uuid === editor.uuid)) {
+          if (isNoteDirty()) showNoteConflict('This note was deleted. Your unsaved draft is still open; copy its contents before closing.');
+          else await closeNoteEditorWithGuard();
+          await loadPinnedNotes();
+          return;
+        }
+      }
+      showNoteConflict('Failed to refresh this note: ' + errorMessage(err));
+      return;
+    }
+    if (noteEditorSession !== session || editingNote !== editor) return;
+    if (native && snapshot.record.revision === editingNoteBaseline?.revision &&
+        snapshot.profile_id === editingNoteBaseline.profileId) {
+      await loadNotes();
+      await loadPinnedNotes();
+      return;
+    }
+    if (isNoteDirty()) {
+      showNoteConflict('This note changed elsewhere. Your draft is still open; save will check the original revision.');
+      return;
+    }
+    editingNote = { ...snapshot.model };
+    editingNoteBaseline = baselineFromSnapshot(snapshot);
+    noteConflictMessage = '';
+    notes = notes.map(note => Number(note.id) === Number(snapshot.model.id) ? snapshot.model : note);
+    const active = document.activeElement;
+    const selector = active?.matches('.note-title-input') ? '.note-title-input'
+      : active?.matches('.note-content-input') ? '.note-content-input' : null;
+    const selection = selector && root.contains(active)
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    renderEditor();
+    const field = selection && root.querySelector(selector);
+    if (field) {
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(...selection);
+    }
+    await loadPinnedNotes();
+  };
   window.addEventListener('snippets:sync-complete', refresh);
   window.addEventListener('agent:content-changed', refresh);
-  window.addEventListener('resolution:notes', async () => {
+  window.addEventListener('resolution:notes', async (event) => {
     if (!root) return;
     // A restored copy may have needed a new folder. Refresh the tree only;
     // never navigate away from a draft to display the recovered record.
     try { folders = await call('list_note_folders'); renderFolders(); }
     catch (err) { showToast('Could not refresh folders: '+errorMessage(err),'error'); }
-    await refresh();
+    await refresh(event);
   });
 }
 

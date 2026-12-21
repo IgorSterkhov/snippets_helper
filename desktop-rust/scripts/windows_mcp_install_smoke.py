@@ -223,19 +223,32 @@ class _Bridge:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise RuntimeError("Windows installer acceptance failed at fixture I308") from None
 
-    def initialize_and_read(self, note_uuid):
-        reply = self.send({
+    @staticmethod
+    def initialize_frame():
+        return {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                        "clientInfo": {"name": "windows-installer-qa", "version": "1"}},
-        })
+        }
+
+    def initialize(self):
+        reply = self.send(self.initialize_frame())
         _require(reply.get("result", {}).get("protocolVersion") == "2025-11-25", "I309")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"}, response=False)
-        reply = self.send({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "get_record", "arguments": {"kind": "note", "uuid": note_uuid}},
-        })
-        result = reply.get("result", {})
+
+    @staticmethod
+    def tool_frame(name, arguments):
+        return {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}
+
+    def call(self, name, arguments):
+        reply = self.send(self.tool_frame(name, arguments))
+        _require(reply.get("id") == 2 and "result" in reply, "I318")
+        return reply["result"]
+
+    def initialize_and_read(self, note_uuid):
+        self.initialize()
+        result = self.call("get_record", {"kind": "note", "uuid": note_uuid})
         record = result.get("structuredContent", {})
         _require(result.get("isError") is False and record.get("target", {}).get("uuid") == note_uuid,
                  "I310")
@@ -246,7 +259,7 @@ class _Bridge:
         reply = self.send({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}})
         _require(reply.get("result") == {}, "I312")
 
-    def wait_for_installer_exit(self):
+    def wait_for_installer_exit(self, *, disconnected=False):
         try:
             status = self.process.wait(timeout=12)
         except subprocess.TimeoutExpired:
@@ -254,6 +267,10 @@ class _Bridge:
         _require(status != 0, "I314")
         diagnostics = self.process.stderr.read(MAX_LINE + 1)
         _require(len(diagnostics) <= MAX_LINE and self._token not in diagnostics, "I315")
+        if disconnected:
+            _require(status == 1 and diagnostics.rstrip(b"\r\n") ==
+                     b"keyboard-helper-mcp: Desktop MCP connection disconnected"
+                     and self._lines.get(timeout=2) == b"", "I319")
 
     def close(self):
         if self.process.poll() is None:
@@ -269,6 +286,16 @@ class _Bridge:
             if pipe is not None:
                 pipe.close()
         self._reader.join(timeout=2)
+
+
+def bridge_denied_before_dispatch(code, stdout, stderr, *, endpoint_present):
+    expected = (
+        b"Could not authenticate the desktop MCP connection; check the app and credential"
+        if endpoint_present else
+        b"Desktop MCP endpoint is unavailable; start the desktop app and enable MCP"
+    )
+    return (code == 1 and stdout == b"" and stderr in
+            (b"keyboard-helper-mcp: " + expected + b"\n", b"keyboard-helper-mcp: " + expected + b"\r\n"))
 
 
 def _ready_bridge(helper, endpoint, token, note_uuid):
@@ -358,8 +385,9 @@ def _run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named
 
     print("PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.")
     from windows_mcp_settings_smoke import run_settings_acceptance
-    run_settings_acceptance(pw=pw, installed_app=installed_app, installed_bridge=installed_bridge,
-                            db=db, tmp=tmp, fixture=fixture, app=app, page_named=page_named)
+    return run_settings_acceptance(pw=pw, installed_app=installed_app, installed_bridge=installed_bridge,
+                                   db=db, tmp=tmp, fixture=fixture, app=app, page_named=page_named,
+                                   staged_hash=staged_hash)
 
 
 def run_install_acceptance(*, pw, source_exe, db, tmp, fixture, app, page_named):

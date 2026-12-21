@@ -16,6 +16,7 @@ import {
   recoverUnsafeTaskDraftAsCopy,
   taskBaseline,
   taskEditingBlocked,
+  taskFieldAlreadySaved,
   taskLinks,
   taskModel,
   taskRecoveryProgress,
@@ -633,6 +634,7 @@ async function copyCheckboxesAsMd(task) {
 }
 
 async function saveField(field, value, task, ctx) {
+  if (taskFieldAlreadySaved(task.id, field, value)) return true;
   markTaskField(task.id, field, value);
   const fields = ['title', 'category_id', 'status_id', 'is_pinned', 'bg_color', 'tracker_url', 'notes_md'];
   try {

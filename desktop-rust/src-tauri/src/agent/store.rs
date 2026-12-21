@@ -21,6 +21,27 @@ struct Field {
     column: &'static str,
     ty: FieldType,
 }
+impl Field {
+    fn create_only(&self) -> bool {
+        matches!(self.name, "folder_uuid" | "task_uuid")
+    }
+
+    fn json_schema(&self) -> Value {
+        match self.ty {
+            Text => json!({"type":"string"}),
+            NullableText => json!({"type":["string","null"]}),
+            Bool => json!({"type":"boolean"}),
+            Integer => json!({"type":"integer","minimum":0,"maximum":i32::MAX}),
+            JsonArray => json!({
+                "type":"array","items":{"type":"object","additionalProperties":false,
+                "properties":{"url":{"type":"string"},"title":{"type":"string"}},
+                "required":["url","title"]}
+            }),
+            Relation(_, false) => uuid_schema(),
+            Relation(_, true) => json!({"anyOf":[uuid_schema(),{"type":"null"}]}),
+        }
+    }
+}
 use FieldType::*;
 const NOTE: &[Field] = &[
     Field {
@@ -213,6 +234,12 @@ impl RecordKind {
             Self::TaskLink => LINK,
         }
     }
+
+    fn patch_fields(self) -> impl Iterator<Item = &'static Field> {
+        // Keep the owner-selected pointer in snapshots/revisions and undo,
+        // but do not grant any MCP mutation the ability to set it.
+        self.fields().iter().filter(|field| field.name != "obsidian_note")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,6 +300,46 @@ pub(crate) fn valid_uuid(uuid: &str) -> Result<(), AgentError> {
     match uuid::Uuid::parse_str(uuid) {
         Ok(parsed) if parsed.to_string() == uuid => Ok(()),
         _ => Err(AgentError::new("invalid", "Expected canonical UUID")),
+    }
+}
+
+pub(super) fn uuid_schema() -> Value {
+    json!({"type":"string","format":"uuid","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})
+}
+
+/// Advertise the same field allowlist enforced by validate_patch.
+pub(super) fn write_fields_schema(kind: RecordKind, create: bool) -> Value {
+    let fields = || kind.patch_fields().filter(|f| create || !f.create_only());
+    let properties = fields()
+        .map(|f| (f.name.to_owned(), f.json_schema()))
+        .collect::<Map<_, _>>();
+    let required = fields()
+        .filter(|f| matches!(f.ty, Relation(_, false)))
+        .map(|f| f.name)
+        .collect::<Vec<_>>();
+    json!({"type":"object","properties":properties,"required":required,
+        "additionalProperties":false,"minProperties":usize::from(!create)})
+}
+
+pub(super) fn validate_write_patch(mutation: &Mutation) -> Result<(), AgentError> {
+    validate_patch(mutation)?;
+    let fields = mutation.fields.as_object().unwrap();
+    let valid = if mutation.create {
+        mutation.expected_revision.is_none()
+            && mutation.target.kind.patch_fields().all(|f| {
+                !matches!(f.ty, Relation(_, false)) || fields.contains_key(f.name)
+            })
+    } else {
+        !fields.is_empty()
+            && mutation.expected_revision.as_ref().is_some_and(|s| !s.is_empty())
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AgentError::new(
+            "invalid",
+            "Missing or unexpected patch fields or revision",
+        ))
     }
 }
 
@@ -387,15 +454,17 @@ pub fn get_record(conn: &Connection, target: &RecordRef) -> Result<ContentRecord
 /// before materializing any content or a full task aggregate in Rust. The
 /// serialized wire limit is checked separately (JSON escaping adds bytes).
 pub(super) fn get_bounded_record(conn: &Connection, target: &RecordRef) -> Result<ContentRecord, AgentError> {
-    const MAX_FIELD_BYTES: u64 = 96 * 1024;
-    const MAX_CHILDREN: u64 = 128;
+    bounded_snapshot(conn, target, 96 * 1024, 128)?.record()
+}
+
+pub(super) fn bounded_snapshot(conn: &Connection, target: &RecordRef, max_bytes: u64, max_children: u64) -> Result<Snapshot, AgentError> {
     let too_large = || AgentError::new("result_too_large", "Stored record exceeds the MCP read budget");
     let (id, _) = live_identity(conn, target.kind.table(), &target.uuid)?;
     let mut bytes: u64 = conn.query_row(
         &format!("SELECT {} FROM {} r WHERE r.id=?1", field_bytes(target.kind), target.kind.table()),
         [id], |r| r.get(0),
     )?;
-    if bytes > MAX_FIELD_BYTES {
+    if bytes > max_bytes {
         return Err(too_large());
     }
     if target.kind == RecordKind::Task {
@@ -405,17 +474,17 @@ pub(super) fn get_bounded_record(conn: &Connection, target: &RecordRef) -> Resul
                 "SELECT {} FROM {} r WHERE r.task_id=?1 AND r.sync_status!='deleted' LIMIT ?2",
                 field_bytes(kind), kind.table()
             ))?;
-            let mut rows = stmt.query(params![id, MAX_CHILDREN + 1 - children])?;
+            let mut rows = stmt.query(params![id, max_children + 1 - children])?;
             while let Some(row) = rows.next()? {
                 children += 1;
                 bytes = bytes.saturating_add(row.get::<_, u64>(0)?);
-                if bytes > MAX_FIELD_BYTES || children > MAX_CHILDREN {
+                if bytes > max_bytes || children > max_children {
                     return Err(too_large());
                 }
             }
         }
     }
-    get_record(conn, target)
+    read(conn, target)
 }
 
 fn field_bytes(kind: RecordKind) -> String {
@@ -442,11 +511,10 @@ pub(crate) fn validate_patch(mutation: &Mutation) -> Result<(), AgentError> {
         let field = mutation
             .target
             .kind
-            .fields()
-            .iter()
+            .patch_fields()
             .find(|f| f.name == key)
             .ok_or_else(|| AgentError::new("invalid", "Unknown or read-only field"))?;
-        if !mutation.create && matches!(key.as_str(), "folder_uuid" | "task_uuid") {
+        if !mutation.create && field.create_only() {
             return Err(AgentError::new(
                 "invalid",
                 "Moving records is not supported",

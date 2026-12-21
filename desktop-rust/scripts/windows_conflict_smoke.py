@@ -5,6 +5,7 @@ also check the disposable NSIS install. No real accounts or user profiles.
 """
 import contextlib
 import ctypes
+from functools import partial
 import hashlib
 import http.server
 import json
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 import uuid
 
 
@@ -33,7 +35,9 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def windows_paths():
+def windows_roots():
+    from windows_mcp_write_profile import exact_path
+
     require(sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REF") == BRANCH, "Refusing to open a desktop profile outside the disposable Windows QA job")
@@ -41,7 +45,16 @@ def windows_paths():
         buf = ctypes.create_unicode_buffer(32768)
         require(ctypes.windll.shell32.SHGetFolderPathW(None, code, None, 0, buf) == 0, "Unknown Windows application data directory")
         return Path(buf.value)
-    roaming, local = known_folder(26), known_folder(28)
+    roaming, local = (exact_path(known_folder(code), directory=True) for code in (26, 28))
+    runner_temp = exact_path(Path(os.environ["RUNNER_TEMP"]), directory=True)
+    require(roaming == Path(os.environ["APPDATA"]) and local == Path(os.environ["LOCALAPPDATA"])
+            and runner_temp not in (roaming, local) and runner_temp != Path(runner_temp.anchor),
+            "Unexpected Windows QA roots")
+    return roaming, local, runner_temp
+
+
+def windows_paths():
+    roaming, local, _ = windows_roots()
     for parent in (roaming, local):
         for name in ("keyboard-helper", "com.keyboard-helper.app"):
             require(not os.path.lexists(parent / name), "Existing application data; refusing to start or modify it")
@@ -54,8 +67,19 @@ class Fixture:
     def __init__(self):
         self.account, self.folder, self.note = (str(uuid.uuid4()) for _ in range(3))
         self.key = secrets.token_hex(24)
+        self.nonce = secrets.token_hex(24)
         self.profile = None
+        self.database_id = None
+        self.startup_defaults = None
+        self.tls_identity = None
+        self.mcp_sync = None
         self.sent_original = False
+        self.peer_publication = threading.Event()
+        self.proxy_publication = threading.Event()
+
+    def no_publication_attempts(self):
+        require(not self.peer_publication.is_set() and not self.proxy_publication.is_set(),
+                "Unexpected desktop publication attempt")
 
     def page(self):
         return {"server_time": STAMP, "changes": {
@@ -98,8 +122,86 @@ class Fixture:
                 "Stale acceptance created a recovery archive")
 
 
+class QuietServer(http.server.ThreadingHTTPServer):
+    # On context exit, join in-flight handlers before checking their flags.
+    daemon_threads = False
+
+    def handle_error(self, *_):
+        pass  # Never include paths, payloads, headers or targets in diagnostics.
+
+    def finish_request(self, request, address):
+        request.settimeout(8)
+        super().finish_request(request, address)
+
+
+@contextlib.contextmanager
+def serve_loopback(server):
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port
+    finally:
+        server.shutdown()
+        thread.join(3)
+        require(not thread.is_alive(), "Loopback listener did not stop")
+
+
+@contextlib.contextmanager
+def denied_egress(fixture):
+    def telegraph(target, *, authority=False):
+        try:
+            name = urlsplit("//" + target if authority else target).hostname
+        except ValueError:
+            return False
+        host = (name or "").rstrip(".").lower()
+        return host == "telegra.ph" or host.endswith(".telegra.ph")
+
+    class Deny(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if (telegraph(self.path, authority=self.command == "CONNECT")
+                    or telegraph(self.headers.get("Host", ""), authority=True)):
+                fixture.proxy_publication.set()
+            # No tunneling, DNS, redirect, body consumption or remote request.
+            self.close_connection = True
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return False
+
+    with QuietServer(("127.0.0.1", 0), Deny) as server, serve_loopback(server) as port:
+        yield port
+
+
+def publication_route(method, target):
+    try:
+        url = urlsplit(target)
+        path = unquote(url.path).lower().rstrip("/")
+    except ValueError:
+        return False
+    # The desktop asks its sync peer for existing Telegra.ph metadata when
+    # showing a snippet. This exact local route does not publish anything.
+    if (method == "GET" and url.path == "/v1/share-links/telegraph"
+            and not (url.scheme or url.netloc or url.fragment)):
+        return False
+    if path == "/v1/share-links/telegraph" or path.startswith("/v1/share-links/telegraph/"):
+        return True
+    return method not in ("GET", "HEAD") and any(
+        path == prefix or path.startswith(prefix + "/") for prefix in ("/v1/share-links", "/v1/public/share", "/share"))
+
+
 @contextlib.contextmanager
 def tls_peer(tmp, fixture):
+    from windows_mcp_write_profile import exact_path
+
+    exact_path(tmp, directory=True)
+    for name in ("ca.key", "ca.pem", "ca.srl", "peer.key", "peer.csr", "peer.ext", "peer.pem"):
+        require(not os.path.lexists(tmp / name), "Refusing existing TLS fixture files")
     openssl = Path(os.environ.get("ProgramFiles", "/nonexistent")) / "Git/usr/bin/openssl.exe"
     if not openssl.is_file():
         openssl = "openssl"
@@ -124,40 +226,64 @@ def tls_peer(tmp, fixture):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if publication_route(self.command, self.path):
+                fixture.peer_publication.set()
+                self.respond(403, {})
+                self.close_connection = True
+                return False
+            return True
         def do_GET(self):
-            if self.path == "/v1/auth/me" and self.headers.get("Authorization") == "Bearer " + fixture.key:
-                self.respond(200, {"user_id": fixture.account})
-            else:
-                self.respond(404, {})
+            if self.headers.get("Authorization") == "Bearer " + fixture.key:
+                if self.path == "/v1/auth/me":
+                    self.respond(200, {"user_id": fixture.account}); return
+                if self.path == "/v1/qa/marker":
+                    self.respond(200, {"account": fixture.account, "nonce": fixture.nonce}); return
+            self.respond(404, {})
         def do_POST(self):
             if self.headers.get("Authorization") != "Bearer " + fixture.key:
                 self.respond(403, {}); return
-            n = int(self.headers.get("Content-Length", "0"))
-            if not 0 < n <= 1024 * 1024:
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if not 0 < n <= 1024 * 1024:
+                    raise ValueError()
+                request = json.loads(self.rfile.read(n))
+                if not isinstance(request, dict):
+                    raise ValueError()
+            except (UnicodeError, ValueError):
                 self.respond(400, {}); return
-            request = json.loads(self.rfile.read(n))
+            mode = fixture.mcp_sync
+            if self.path == "/v1/sync/push":
+                changes = request.get("changes")
+                # Keep the original sentinel even for rejected or malformed
+                # pushes, including a UUID submitted under the wrong table.
+                if isinstance(changes, dict) and any(
+                        isinstance(row, dict) and row.get("uuid") == fixture.note
+                        for rows in changes.values() if isinstance(rows, list) for row in rows):
+                    fixture.sent_original = True
+            if mode is not None and self.path in ("/v1/sync/pull", "/v1/sync/push"):
+                self.respond(*mode.request(self.path.rsplit("/", 1)[1], request)); return
             if self.path == "/v1/sync/pull" and "last_sync_at" in request:
                 self.respond(200, fixture.page()); return
-            if self.path == "/v1/sync/push":
-                rows = request.get("changes", {}).get("notes", [])
-                if any(r.get("uuid") == fixture.note for r in rows):
-                    fixture.sent_original = True
-            self.respond(409, {})  # This peer never accepts any writes.
+            self.respond(409, {})  # Original scenario always rejects pushes.
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer) as httpd:
+    with QuietServer(("127.0.0.1", 0), Peer) as httpd:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(tmp / "peer.pem", tmp / "peer.key")
         httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield f"https://127.0.0.1:{httpd.server_port}", tmp / "ca.pem"
-        finally:
-            httpd.shutdown(); thread.join(3)
+        with serve_loopback(httpd) as port:
+            url, ca = f"https://127.0.0.1:{port}", tmp / "ca.pem"
+            fixture.tls_identity = (url, ca, hashlib.sha256(ca.read_bytes()).digest())
+            try:
+                yield url, ca
+            finally:
+                fixture.tls_identity = None
 
 
 @contextlib.contextmanager
-def app(pw, exe, tmp, session):
+def app(pw, exe, tmp, session, *, expose_process=False, egress_port=9):
     webdata = tmp / session
     webdata.mkdir()
     # Use the ephemeral port reported in this run's own new WebView2 folder;
@@ -165,10 +291,13 @@ def app(pw, exe, tmp, session):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "APPDATA","LOCALAPPDATA","USERPROFILE","SYSTEMROOT","WINDIR","PATH","TEMP","TMP",
         "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMDATA","COMPUTERNAME","USERNAME","COMSPEC"}}
+    require(type(egress_port) is int and 0 < egress_port < 65536, "Invalid QA egress observer")
+    proxy = f"http://127.0.0.1:{egress_port}"
     env.update(KH_FORCE_SHOW="1", WEBVIEW2_USER_DATA_FOLDER=str(webdata),
-               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --disable-background-networking --proxy-server=127.0.0.1:9",
-               HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
-    proc = subprocess.Popen([str(exe)], cwd=tmp, env=env)
+               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=("--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 "
+                                                        f"--disable-background-networking --proxy-server={proxy}"),
+               HTTPS_PROXY=proxy, HTTP_PROXY=proxy, ALL_PROXY=proxy, NO_PROXY="127.0.0.1,localhost")
+    proc = subprocess.Popen([str(exe)], cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         end = time.monotonic() + 50
         while time.monotonic() < end:
@@ -180,7 +309,7 @@ def app(pw, exe, tmp, session):
                     port = int(lines[0])
                     require(0 < port < 65536, "Invalid test port")
                     browser = pw.chromium.connect_over_cdp(f"ws://127.0.0.1:{port}{lines[1]}", timeout=12000)
-                    yield browser
+                    yield (browser, proc) if expose_process else browser
                     return
             time.sleep(.25)
         raise RuntimeError("QA WebView2 did not report its own debugging endpoint")
@@ -220,6 +349,10 @@ def open_inspector(browser):
 
 def main(require_installer=False):
     exe, db = windows_paths()  # Before imports, starting a process, or opening any DB.
+    from windows_mcp_experiment import capture_startup_defaults
+    from windows_mcp_write_profile import checked_db
+
+    roaming, _, runner_temp = windows_roots()
     installer_env = ("WINDOWS_MCP_NSIS_INSTALLER", "WINDOWS_MCP_STAGED_BRIDGE")
     installing = all(os.environ.get(k) for k in installer_env)
     require(not (require_installer or any(os.environ.get(k) for k in installer_env)) or installing,
@@ -228,24 +361,31 @@ def main(require_installer=False):
     fixture = Fixture()
     # The hosted VM is discarded after this job; WebView2 children can briefly
     # retain file locks. Never clean or reset an existing desktop data folder.
-    tmp = Path(tempfile.mkdtemp(prefix="desktop-qa-", dir=os.environ["RUNNER_TEMP"]))
+    tmp = Path(tempfile.mkdtemp(prefix="desktop-qa-", dir=runner_temp))
     def connection():
+        require(checked_db(db, roaming / "keyboard-helper/keyboard_helper.db") == fixture.database_id,
+                "Unexpected database instance")
         return sqlite3.connect(db.as_uri()+"?mode=rw", uri=True, timeout=5)
-    with sync_playwright() as pw, tls_peer(tmp, fixture) as (url, ca):
-        with app(pw, exe, tmp, "initial-webview") as browser:
+    with denied_egress(fixture) as proxy_port, sync_playwright() as pw, tls_peer(tmp, fixture) as (url, ca):
+        launch = partial(app, egress_port=proxy_port)
+        with launch(pw, exe, tmp, "initial-webview") as browser:
             main_page = page_named(browser, "index.html")
             skip = main_page.get_by_role("button", name="Skip", exact=True)
             skip.click()
             skip.wait_for(state="hidden")  # Native setup_complete was awaited before removal.
             main_page.locator('.tab-btn[title="Settings"]').wait_for()
+        fixture.database_id = checked_db(db, roaming / "keyboard-helper/keyboard_helper.db")
         with contextlib.closing(connection()) as c, c:
+            fixture.startup_defaults = capture_startup_defaults(c)
             fixture.seed(c, url, ca)
             fixture.verify_profile(c)
         if installing:
             from windows_mcp_install_smoke import run_install_acceptance
-            run_install_acceptance(pw=pw, source_exe=exe, db=db, tmp=tmp,
-                                   fixture=fixture, app=app, page_named=page_named)
-        with app(pw, exe, tmp, "accept-webview") as browser:
+            require(run_install_acceptance(pw=pw, source_exe=exe, db=db, tmp=tmp,
+                                           fixture=fixture, app=launch, page_named=page_named) is True,
+                    "Installed write acceptance did not complete")
+        require(fixture.mcp_sync is None, "MCP sync mode must be closed before conflict QA")
+        with launch(pw, exe, tmp, "accept-webview") as browser:
             view = open_inspector(browser)
             view.locator("[data-fetch-live]").click()
             view.get_by_text(SERVER, exact=True).wait_for()
@@ -264,7 +404,7 @@ def main(require_installer=False):
             view.locator("[data-restore]").wait_for()
         with contextlib.closing(connection()) as c:
             fixture.verify_profile(c)
-        with app(pw, exe, tmp, "restore-webview") as browser:
+        with launch(pw, exe, tmp, "restore-webview") as browser:
             view = open_inspector(browser)
             view.locator("[data-restore]").click()
             view.locator("[data-confirm]").click()
@@ -278,7 +418,10 @@ def main(require_installer=False):
             require(len(rows) == 1 and rows[0][0] != fixture.note and rows[0][1] == EDIT, "Recovery copy mismatch")
             require(c.execute("SELECT count(*) FROM notes WHERE content=?", (EDIT,)).fetchone() == (1,), "Duplicate recovery copy")
         require(not fixture.sent_original, "A local edit of the original was offered for upload")
+    fixture.no_publication_attempts()  # Both listeners and all app processes have stopped.
     print("PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.")
+    if installing:
+        print("PASS: installed MCP trusted writes and recovery")
 
 
 if __name__ == "__main__":
@@ -299,4 +442,8 @@ if __name__ == "__main__":
             print("::error::Windows fixture failed at " + " -> ".join(frames), flush=True)
             if re.fullmatch(r"Windows installer acceptance failed at fixture I[0-9]{3}", str(exc)):
                 print("::error::" + str(exc), flush=True)
-        raise
+                if str(exc).endswith(("I602", "I609", "I611")):
+                    print("::error::BLOCKED: same-token public link evidence not established", flush=True)
+            if str(exc) == "Unexpected desktop publication attempt":
+                print("::error::Unexpected desktop publication attempt", flush=True)
+        raise SystemExit(1) from None

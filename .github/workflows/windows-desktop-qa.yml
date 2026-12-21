@@ -42,12 +42,66 @@ jobs:
           }
           cargo build --locked --features tauri/custom-protocol --bin keyboard-helper
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Windows named pipe and first permitted note
+      - name: Windows private daily recovery backups on disposable NTFS
         working-directory: desktop-rust/src-tauri
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($case in @('agent::private_fs::canonical_drive_path_checks_the_root_and_children','agent::ipc_tests::mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop','agent::ipc_tests::mcp_first_note_read_through_desktop_runtime')) {
+          $tempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetTempPath()))
+          if ($tempDrive.DriveFormat -ne 'NTFS') { throw 'Backup tests require an NTFS temp directory' }
+          foreach ($case in @(
+            'agent::backup::tests::live_wal_contents_survive_backup_and_restart',
+            'agent::backup::tests::rotates_only_verified_registered_backups_after_new_success',
+            'agent::backup::tests::clock_rollback_refuses_new_day_outside_seven_retained_backups',
+            'agent::backup::tests::clock_rollback_refuses_old_registered_day_after_interrupted_rotation',
+            'agent::backup::tests::interim_repair_restarts_after_registered_backup_left_its_staging_link',
+            'agent::backup::tests::interim_repair_failed_backup_retries_do_not_accumulate_files',
+            'agent::backup::tests::windows_expiration_resumes_after_unlink_and_registry_failure',
+            'agent::backup::tests::windows_expiration_preserves_old_backup_if_newer_backup_is_invalid_without_intent',
+            'agent::backup::tests::windows_expiration_preserves_old_backup_if_newer_backup_is_invalid_with_intent',
+            'agent::backup::tests::windows_out_of_order_expiration_requires_all_retained_backups',
+            'agent::backup::tests::windows_expiration_will_not_skip_a_missing_backup_without_intent',
+            'agent::backup::tests::windows_directory_with_everyone_read_is_rejected_without_repair',
+            'agent::backup::tests::windows_registered_file_with_everyone_read_is_not_reused_or_rotated',
+            'agent::backup::tests::windows_registered_file_with_extra_link_is_not_reused_or_rotated',
+            'agent::backup::tests::windows_committed_pair_with_everyone_read_is_not_detached',
+            'agent::backup::tests::windows_committed_pair_with_third_link_is_not_detached',
+            'agent::private_fs::windows::windows_backup_accepts_inherited_owner_system_aces',
+            'agent::private_fs::windows::windows_backup_directory_guard_denies_rename_until_dropped',
+            'agent::private_fs::windows::windows_backup_stage_guard_denies_rename_until_dropped',
+            'agent::private_fs::windows::windows_management_directory_uses_legacy_dacl_not_backup_owner_policy',
+            'agent::private_fs::windows::windows_directory_and_file_reject_mismatched_owner_sid'
+          )) {
+            $lines = cargo test --locked --lib "$case" -- --exact
+            $result = $LASTEXITCODE
+            $lines | Write-Output
+            if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
+              Write-Output "::error::Required Windows backup test did not pass: $case"
+              exit 1
+            }
+          }
+      - name: Windows named pipe, first permitted note, and durable writes
+        working-directory: desktop-rust/src-tauri
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($case in @(
+            'agent::private_fs::canonical_drive_path_checks_the_root_and_children',
+            'agent::ipc_tests::mcp_runtime_windows_pipe_rejects_second_server_and_releases_after_stop',
+            'agent::ipc_tests::mcp_first_note_read_through_desktop_runtime',
+            'agent::ipc_tests::mcp_trusted_ipc_disconnect_still_dispatches_fresh_commit_and_undo',
+            'agent::mcp_tests::write::trusted_write_creates_and_updates_all_kinds_with_compact_durable_receipts',
+            'agent::mcp_tests::write::trusted_write_fresh_database_does_not_inherit_the_first_profile',
+            'agent::mcp_tests::write::trusted_write_denies_scope_before_replay_and_on_revocation',
+            'agent::mcp_tests::write::trusted_write_rejects_stale_child_and_parent_without_partial_writes',
+            'agent::mcp_tests::write::trusted_write_blocks_on_backup_and_rolls_back_on_history_failure',
+            'agent::mcp_tests::write::trusted_write_rolls_back_when_a_journal_insert_is_skipped',
+            'agent::mcp_tests::write::trusted_write_snippet_schema_does_not_advertise_vault_pointer',
+            'agent::mcp_tests::write::trusted_write_snippet_create_rejects_vault_pointer',
+            'agent::mcp_tests::write::trusted_write_snippet_update_and_undo_preserve_owner_vault_pointer',
+            'commands::shortcuts::vault_read_tests::obsidian_vault_read_requires_portable_relative_paths',
+            'commands::shortcuts::vault_read_tests::obsidian_vault_read_rejects_ambiguous_hard_link'
+          )) {
             $lines = cargo test --locked --lib "$case" -- --exact
             $result = $LASTEXITCODE
             $lines | Write-Output
@@ -64,7 +118,7 @@ jobs:
             Write-Output "::error::Packaged MCP helper runtime acceptance failed"
             exit 1
           }
-      - name: Read through the helper with native Codex CLI (no account or model turn)
+      - name: Read and write through the helper with native Codex CLI (no account or model turn)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: desktop-rust/src-tauri
         shell: pwsh
@@ -82,6 +136,13 @@ jobs:
           $lines | Write-Output
           if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
             Write-Output "::error::Codex Windows first read failed"
+            exit 1
+          }
+          $lines = cargo test --locked --lib agent::ipc_tests::mcp_built_bridge_codex_app_server_trusted_writes_isolated -- --exact --ignored
+          $result = $LASTEXITCODE
+          $lines | Write-Output
+          if ($result -ne 0 -or -not ($lines -match 'test result: ok\. 1 passed; 0 failed;')) {
+            Write-Output "::error::Codex Windows trusted writes failed"
             exit 1
           }
       - name: Assemble disposable NSIS installer (no signing or upload)
@@ -102,13 +163,56 @@ jobs:
           "WINDOWS_MCP_NSIS_INSTALLER=$($files[0].FullName)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           $helper = (Resolve-Path 'src-tauri/binaries/keyboard-helper-mcp-x86_64-pc-windows-msvc.exe').Path
           "WINDOWS_MCP_STAGED_BRIDGE=$helper" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Check installed helper across reinstall and conflict recovery in WebView2
+      - name: Exercise disposable MCP profile guard and local API routes
+        id: isolation_guard
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: desktop-rust/scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check fastapi==0.168.3 'SQLAlchemy[asyncio]==2.0.59' httpx==0.29.0 pydantic==2.14.4 aiosqlite==0.22.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Explicit test selectors: a missing/renamed case must fail, not run 0 tests.
+          python -B -m unittest -v `
+            test_mcp_settings_setup.GeneratedSetupTests.test_only_the_installed_helper_can_be_launched_with_the_issued_endpoint `
+            test_mcp_settings_setup.WriteGuardTests.test_write_refuses_mismatched_profile_before_call `
+            test_mcp_settings_setup.WriteGuardTests.test_alternate_empty_profile_never_inherits_marker_or_writes `
+            test_mcp_settings_setup.WriteGuardTests.test_bad_setup_or_tls_peer_never_opens_sqlite `
+            test_mcp_settings_setup.WriteGuardTests.test_db_or_sidecar_swapped_during_tls_never_opens_sqlite `
+            test_mcp_settings_setup.WriteGuardTests.test_preflight_rejects_replaced_db_sidecar_helper_setup_and_off_loopback `
+            test_mcp_settings_setup.WriteGuardTests.test_each_call_rechecks_authenticated_marker_and_does_not_repeat_after_failure `
+            test_windows_mcp_sync_peer.RouteTest.test_seed_uses_original_db_and_only_the_write_experiment_reaches_real_routes `
+            test_windows_mcp_sync_peer.RouteTest.test_exact_batch_ack_and_same_token_public_content_across_edit_and_reverse `
+            test_windows_mcp_sync_peer.RouteTest.test_desktop_peer_records_forbidden_publication_even_before_auth_or_body `
+            test_windows_mcp_sync_peer.RouteTest.test_desktop_peer_does_not_count_local_telegraph_metadata_as_publication `
+            test_windows_mcp_sync_peer.WorkerProtocolTest.test_late_valid_ack_cannot_satisfy_another_exchange_after_timeout `
+            test_windows_mcp_sync_peer.StartupDefaultsTest.test_only_exact_fresh_defaults_can_enter_allowlist `
+            test_windows_mcp_installed_write.DeliveryEvidenceTest.test_requires_fresh_exact_ack_then_controlled_pull `
+            test_windows_mcp_installed_write.DenialEvidenceTest.test_distinguishes_authentication_unavailable_and_an_unknown_outcome `
+            test_windows_mcp_installed_write.PublicationProxyTest.test_local_deny_proxy_observes_telegraph_and_never_tunnels
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.installer.outcome == 'success' && steps.isolation_guard.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check playwright==1.56.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python desktop-rust/scripts/windows_conflict_smoke.py --require-installer
+          $lines = @(python desktop-rust/scripts/windows_conflict_smoke.py --require-installer)
+          $result = $LASTEXITCODE
+          $markers = @(
+            'PASS: disposable current-user NSIS install replaced its live helper and the reinstalled helper read the isolated fixture.',
+            'PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.',
+            'PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.',
+            'PASS: installed MCP trusted writes and recovery'
+          )
+          $lines | Where-Object { $_ -cin $markers -or $_ -match '^::error::(Windows fixture failed at (gui|install):[0-9]+( -> (gui|install):[0-9]+)*|Windows installer acceptance failed at fixture I[0-9]{3}|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)$' } | Write-Output
+          if ($result -ne 0) { exit $result }
+          foreach ($marker in $markers) {
+            if (@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+              Write-Output '::error::A required installed QA marker is missing or duplicated'
+              exit 1
+            }
+          }
       - name: Prepare exactly two disposable WSL2 test executables
         id: wslpair
         if: ${{ success() && github.event_name == 'push' && contains(github.event.head_commit.message, '[wsl2-qa]') }}
@@ -131,14 +235,7 @@ jobs:
           foreach ($item in @($testFile,$bridge)) {
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or $item.Length -gt 200MB) { throw 'Unexpected test binary' }
           }
-          $stage = Join-Path $env:RUNNER_TEMP 'wsl2-fixture-pair'
-          if (Test-Path -LiteralPath $stage) { throw 'Refusing existing staging directory' }
-          New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
-          Copy-Item -LiteralPath $testFile.FullName -Destination (Join-Path $stage 'mcp-runtime-test.exe')
-          Copy-Item -LiteralPath $bridge.FullName -Destination (Join-Path $stage 'keyboard-helper-mcp.exe')
-          $entries = @(Get-ChildItem -LiteralPath $stage -Force)
-          if ($entries.Count -ne 2) { throw 'Unexpected staging contents' }
-          python ../scripts/check_wsl_fixture_pair.py "$stage"
+          python -B ../scripts/check_wsl_fixture_pair.py $bridge.FullName $testFile.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain approved two-file WSL2 fixture for one day
         if: ${{ success() && steps.wslpair.outcome == 'success' }}

@@ -5,14 +5,16 @@ mod store;
 mod types;
 mod permissions;
 pub(crate) mod runtime;
+pub(crate) mod dispatch;
+pub(crate) mod journal;
 mod protocol;
 mod read;
+mod write;
 #[cfg(any(unix, windows))]
 mod ipc;
 pub mod backup;
 pub mod ui;
 mod service;
-pub use service::apply_group_with_backup;
 mod private_fs;
 pub use history::{apply_group, undo_operation, undo_record};
 pub use history::{history_revisions, history_storage_bytes, list_history};

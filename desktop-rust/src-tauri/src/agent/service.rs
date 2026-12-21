@@ -4,29 +4,36 @@ use rusqlite::{Connection, TransactionBehavior};
 /// Production agent entry point. `resolve_policy` must capture only immutable
 /// authenticated session identity, never a previously resolved AccessPolicy.
 /// It reads current enablement, credential generation and scopes from each tx.
-pub fn apply_group_with_backup(
+/// Prepare the bounded response before commit; packing failure rolls back the
+/// content and history. The caller must dispatch any events after unlocking.
+pub(super) fn apply_group_with_backup<T>(
     conn: &mut Connection,
     request: &WriteGroup,
-    directory: &std::path::Path,
     resolve_policy: impl Fn(&Connection) -> Result<AccessPolicy, AgentError>,
-) -> Result<WriteResult, AgentError> {
-    apply_with_prewrite(conn, request, resolve_policy, |source| {
-        backup::ensure_daily_backup(source, directory).map(|_| ())
-    })
+    prepare_result: impl FnOnce(WriteResult) -> Result<T, AgentError>,
+) -> Result<T, AgentError> {
+    apply_with_prewrite(
+        conn,
+        request,
+        resolve_policy,
+        backup::ensure_profile_backup,
+        prepare_result,
+    )
 }
 
-fn apply_with_prewrite(
+fn apply_with_prewrite<T>(
     conn: &mut Connection,
     request: &WriteGroup,
     resolve_policy: impl Fn(&Connection) -> Result<AccessPolicy, AgentError>,
     before_write: impl FnOnce(&Connection) -> Result<(), AgentError>,
-) -> Result<WriteResult, AgentError> {
+    prepare_result: impl FnOnce(WriteResult) -> Result<T, AgentError>,
+) -> Result<T, AgentError> {
     {
         let tx = conn.transaction()?;
         let policy = resolve_policy(&tx)?;
         let (_, cached) = history::preflight(&tx, &policy, request)?;
         if let Some(result) = cached {
-            return Ok(result);
+            return prepare_result(result);
         }
         tx.commit()?;
     }
@@ -34,6 +41,10 @@ fn apply_with_prewrite(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let policy = resolve_policy(&tx)?;
     let result = history::apply_in_transaction(&tx, &policy, request)?;
+    if !result.replayed {
+        journal::ensure_inspectable(&tx, &result.operation_id)?;
+    }
+    let result = prepare_result(result)?;
     tx.commit()?;
     Ok(result)
 }
@@ -42,26 +53,21 @@ fn apply_with_prewrite(
 mod tests {
     use super::*;
     use crate::db::{queries, run_migrations};
+    use rusqlite::params;
     use serde_json::json;
 
-    fn resolver(conn: &Connection) -> Result<AccessPolicy, AgentError> {
-        let value: String = conn.query_row("SELECT setting_value FROM app_settings WHERE computer_id='test' AND setting_key='authority'", [], |r| r.get(0))?;
-        let v: serde_json::Value = serde_json::from_str(&value)?;
-        // The authenticated session captured generation '1'; rotation must deny it.
-        if v["generation"] != "1" {
-            return Err(AgentError::new("forbidden", "Credential revoked"));
-        }
-        Ok(AccessPolicy {
-            enabled: v["enabled"] == true,
-            credential_id: "credential1".into(),
-            modules: vec!["notes".into()],
-            note_folder_uuids: serde_json::from_value(v["folders"].clone())?,
-        })
+    fn flag(conn: &Connection, value: &str) {
+        let host = hostname::get().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings(computer_id,setting_key,setting_value) VALUES(?1,?2,?3)
+             ON CONFLICT(computer_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value",
+            params![host.to_string_lossy(), ui::TRUSTED_WRITES_KEY, value],
+        ).unwrap();
     }
 
     #[test]
-    fn final_transaction_rechecks_disable_rotation_and_scope_from_second_connection() {
-        for change in ["disable", "rotate", "scope"] {
+    fn final_transaction_rechecks_canonical_authority_after_backup() {
+        for change in ["flag", "malformed", "disable", "rotate", "scope", "profile"] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("profile.db");
             let mut conn = Connection::open(&path).unwrap();
@@ -82,19 +88,35 @@ mod tests {
                     fields: json!({"content":"forbidden change"}),
                 }],
             };
-            let initial = json!({"enabled":true,"generation":"1","folders":[folder.uuid]});
-            queries::set_setting(&conn, "test", "authority", &initial.to_string()).unwrap();
-            let result = apply_with_prewrite(&mut conn, &request, resolver, |_| {
-                let other = Connection::open(&path).unwrap();
-                let mut changed = initial.clone();
-                match change {
-                    "disable" => changed["enabled"] = json!(false),
-                    "rotate" => changed["generation"] = json!("2"),
-                    _ => changed["folders"] = json!([]),
-                }
-                queries::set_setting(&other, "test", "authority", &changed.to_string()).unwrap();
-                Ok(())
-            });
+            let modules = ["notes".into()];
+            permissions::configure(&mut conn, true, &modules, &[folder.uuid]).unwrap();
+            let key = permissions::test_rotate_write(&mut conn);
+            let session = permissions::authenticate(&conn, &key).unwrap();
+            let result = apply_with_prewrite(
+                &mut conn,
+                &request,
+                |tx| permissions::resolve_write(tx, &session),
+                |source| {
+                    backup::ensure_profile_backup(source).unwrap();
+                    let mut other = Connection::open(&path).unwrap();
+                    match change {
+                        "flag" => flag(&other, "false"),
+                        "malformed" => flag(&other, "TRUE"),
+                        "disable" => permissions::configure(&mut other, false, &modules, &[]).unwrap(),
+                        "rotate" => { permissions::rotate(&mut other).unwrap(); }
+                        "scope" => permissions::configure(&mut other, true, &modules, &[]).unwrap(),
+                        "profile" => {
+                            other.execute(
+                                "UPDATE agent_local_profile SET profile_uuid=?1",
+                                [uuid::Uuid::new_v4().to_string()],
+                            ).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                },
+                Ok,
+            );
             assert!(result.is_err(), "accepted revoked {change}");
             assert_eq!(
                 get_record(&conn, &target).unwrap().fields["content"],
@@ -105,6 +127,35 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0);
         }
+    }
+
+    #[test]
+    fn response_rejection_is_before_content_and_history_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(root.path().join("profile.db")).unwrap();
+        run_migrations(&conn).unwrap();
+        permissions::configure(&mut conn, true, &["snippets".into()], &[]).unwrap();
+        let key = permissions::test_rotate_write(&mut conn);
+        let session = permissions::authenticate(&conn, &key).unwrap();
+        let target = RecordRef { kind: RecordKind::Snippet, uuid: uuid::Uuid::new_v4().to_string() };
+        let request = WriteGroup {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            label: "test".into(),
+            mutations: vec![Mutation {
+                target: target.clone(),
+                expected_revision: None,
+                create: true,
+                fields: json!({"name":"S","value":"new"}),
+            }],
+        };
+        let resolve = |tx: &Connection| permissions::resolve_write(tx, &session);
+        let failure = apply_group_with_backup(&mut conn, &request, resolve, |_: WriteResult| {
+            Err::<(), _>(AgentError::new("result_too_large", "Test response rejection"))
+        }).unwrap_err();
+        assert_eq!(failure.code, "result_too_large");
+        assert_eq!(get_record(&conn, &target).unwrap_err().code, "not_found");
+        assert!(list_history(&conn, None, None).unwrap().entries.is_empty());
+        assert!(!apply_group_with_backup(&mut conn, &request, resolve, Ok).unwrap().replayed);
     }
 
     #[test]
@@ -132,11 +183,11 @@ mod tests {
             note_folder_uuids: vec![],
         };
         let fail = |_: &Connection| Err(AgentError::new("backup", "disk full"));
-        assert!(apply_with_prewrite(&mut conn, &request, |_| Ok(policy.clone()), fail).is_err());
+        assert!(apply_with_prewrite(&mut conn, &request, |_| Ok(policy.clone()), fail, Ok).is_err());
         assert_eq!(get_record(&conn, &target).unwrap().fields["value"], "A");
         apply_group(&mut conn, &policy, &request).unwrap();
         assert!(
-            apply_with_prewrite(&mut conn, &request, |_| Ok(policy.clone()), fail)
+            apply_with_prewrite(&mut conn, &request, |_| Ok(policy.clone()), fail, Ok)
                 .unwrap()
                 .replayed
         );
@@ -144,6 +195,6 @@ mod tests {
             enabled: false,
             ..policy
         };
-        assert!(apply_with_prewrite(&mut conn, &request, |_| Ok(revoked.clone()), fail).is_err());
+        assert!(apply_with_prewrite(&mut conn, &request, |_| Ok(revoked.clone()), fail, Ok).is_err());
     }
 }

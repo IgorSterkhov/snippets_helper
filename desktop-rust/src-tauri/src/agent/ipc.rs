@@ -1,13 +1,14 @@
 //! Private, application-owned stream endpoint. This module is not started
 //! automatically; the trusted app lifecycle will own its Endpoint handle.
 use super::{
+    dispatch::CommitHook,
     permissions,
     protocol::{Peer, MAX_FRAME_BYTES},
 };
 use crate::db::DbState;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{io, sync::Arc, time::Duration};
+use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
@@ -24,6 +25,7 @@ pub(super) struct Endpoint {
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     credential_generation: watch::Sender<u64>,
+    accepting: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -37,6 +39,7 @@ impl Endpoint {
     }
 
     fn signal_stop(&mut self) {
+        self.accepting.store(false, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -115,6 +118,7 @@ async fn serve(
     mut io: impl AsyncRead + AsyncWrite + Unpin,
     db: Arc<DbState>,
     permit: OwnedSemaphorePermit,
+    dispatch: Dispatch,
 ) -> io::Result<()> {
     let permit = Arc::new(permit);
     let client_nonce: [u8; NONCE_BYTES] = receive(&mut io, NONCE_BYTES, IO_DEADLINE)
@@ -143,10 +147,11 @@ async fn serve(
         .map_err(|_| denied())?;
     let mut peer = blocking(&permit, {
         let db = db.clone();
+        let (accepting, closing) = (dispatch.accepting, dispatch.closing);
         move || {
             // Revocation while the client computes its proof still denies the session.
             permissions::resolve_read(&db.lock_recover(), &session).map_err(|_| denied())?;
-            Ok::<_, io::Error>(Peer::from_session(session))
+            Ok::<_, io::Error>(Peer::from_session(session).with_liveness(accepting, closing))
         }
     })
     .await??;
@@ -154,8 +159,12 @@ async fn serve(
     loop {
         let request = receive(&mut io, MAX_FRAME_BYTES, IDLE_DEADLINE).await?;
         let db = db.clone();
+        let hook = dispatch.hook.clone();
         let (next, reply) = blocking(&permit, move || {
-            let reply = peer.handle(&db, &request);
+            let reply = match hook {
+                Some(hook) => peer.handle_with_commit(&db, &request, |change| hook(change)),
+                None => peer.handle(&db, &request),
+            };
             (peer, reply)
         })
         .await?;
@@ -173,12 +182,20 @@ async fn serve(
     }
 }
 
+#[derive(Clone)]
+struct Dispatch {
+    accepting: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    hook: Option<CommitHook>,
+}
+
 fn spawn_client<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     clients: &mut JoinSet<()>,
     io: I,
     db: Arc<DbState>,
     permit: OwnedSemaphorePermit,
     generation: &watch::Receiver<u64>,
+    dispatch: Dispatch,
 ) {
     let mut generation = generation.clone();
     let _ = generation.borrow_and_update();
@@ -187,7 +204,7 @@ fn spawn_client<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // wakes an idle bridge and frees permits held by abandoned clients.
         tokio::select! { biased;
             _ = generation.changed() => {},
-            _ = serve(io,db,permit) => {},
+            _ = serve(io,db,permit,dispatch) => {},
         }
     });
 }
@@ -332,7 +349,12 @@ mod unix {
             dir.join("mcp.sock")
         }
 
+        #[cfg(test)]
         pub fn unix(dir: &Path, db: Arc<DbState>) -> io::Result<Self> {
+            Self::unix_with_hook(dir, db, None, Arc::default())
+        }
+
+        pub fn unix_with_hook(dir: &Path, db: Arc<DbState>, hook: Option<CommitHook>, closing: Arc<AtomicBool>) -> io::Result<Self> {
             let parent = dir.parent().ok_or_else(denied)?;
             super::super::private_fs::no_links(parent)?;
             let uid = unsafe { libc::geteuid() };
@@ -363,6 +385,8 @@ mod unix {
             record_stamp(&mut lock, &socket_path.path)?;
             let (stop, stopped) = oneshot::channel();
             let (credential_generation, generation) = watch::channel(0);
+            let accepting = Arc::new(AtomicBool::new(true));
+            let dispatch = Dispatch { accepting: accepting.clone(), closing, hook };
             let task = tokio::spawn(async move {
                 // Declaration order also keeps the lock held through cleanup
                 // if the asynchronous runtime cancels us during shutdown.
@@ -393,9 +417,13 @@ mod unix {
                     {
                         continue;
                     }
-                    spawn_client(&mut clients,io,db.clone(),permit,&generation);
+                    spawn_client(&mut clients,io,db.clone(),permit,&generation,dispatch.clone());
                 } } => {} }
+                dispatch.accepting.store(false, Ordering::Release);
                 clients.shutdown().await;
+                // Blocking workers can outlive closed streams. Drain their
+                // permits after fencing admission, including post-commit hooks.
+                let _drained = permits.acquire_many(CLIENTS as u32).await;
                 drop(listener);
                 let path = socket_path.path.clone();
                 drop(socket_path);
@@ -407,6 +435,7 @@ mod unix {
                 stop: Some(stop),
                 task,
                 credential_generation,
+                accepting,
             })
         }
     }
@@ -466,11 +495,18 @@ mod windows {
             format!(r"\\.\pipe\keyboard-helper-mcp-{profile}")
         }
 
+        #[cfg(test)]
         pub fn windows(profile: uuid::Uuid, db: Arc<DbState>) -> io::Result<Self> {
+            Self::windows_with_hook(profile, db, None, Arc::default())
+        }
+
+        pub fn windows_with_hook(profile: uuid::Uuid, db: Arc<DbState>, hook: Option<CommitHook>, closing: Arc<AtomicBool>) -> io::Result<Self> {
             let name = Self::windows_name(profile);
             let mut waiting = server(&name, true)?;
             let (stop, stopped) = oneshot::channel();
             let (credential_generation, generation) = watch::channel(0);
+            let accepting = Arc::new(AtomicBool::new(true));
+            let dispatch = Dispatch { accepting: accepting.clone(), closing, hook };
             let task = tokio::spawn(async move {
                 let permits = Arc::new(Semaphore::new(CLIENTS));
                 let mut clients = JoinSet::new();
@@ -488,15 +524,18 @@ mod windows {
                         break;
                     };
                     let io = std::mem::replace(&mut waiting, next);
-                    spawn_client(&mut clients,io,db.clone(),permit,&generation);
+                    spawn_client(&mut clients,io,db.clone(),permit,&generation,dispatch.clone());
                 } } => {} }
+                dispatch.accepting.store(false, Ordering::Release);
                 clients.shutdown().await;
+                let _drained = permits.acquire_many(CLIENTS as u32).await;
                 drop(waiting);
             });
             Ok(Self {
                 stop: Some(stop),
                 task,
                 credential_generation,
+                accepting,
             })
         }
     }

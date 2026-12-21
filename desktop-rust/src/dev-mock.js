@@ -1207,7 +1207,7 @@
     },
 
     // ── Shortcuts ───────────────────────────────────────
-    async list_shortcuts() { return storeGet('shortcuts', []); },
+    async list_shortcuts() { return storeGet('shortcuts', []).filter(s => s.sync_status !== 'deleted'); },
     async search_shortcuts({ query }) {
       const q = (query || '').toLowerCase();
       return storeGet('shortcuts', []).filter(s =>
@@ -1601,7 +1601,7 @@
     },
     async list_notes({ folderId }) {
       return storeGet('notes', [])
-        .filter(n => folderId == null || n.folder_id === folderId)
+        .filter(n => n.sync_status !== 'deleted' && (folderId == null || n.folder_id === folderId))
         .sort((a, b) =>
           Number(b.is_pinned) - Number(a.is_pinned)
           || String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
@@ -3150,10 +3150,10 @@
   };
   const mockMcpAccessKey = 'agent_mcp_access_mock';
   const mcpUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-  function mockMcpStatus() {
-    const saved = storeGet(mockMcpAccessKey, {enabled: false, modules: [], note_folder_uuids: [], has_credential: false});
-    return {...saved, endpoint: saved.enabled && saved.has_credential ? '/mock/local-mcp.sock' : null, endpoint_error: null};
-  }
+  const mcpScopeKey = ({enabled, modules, note_folder_uuids}) =>
+    JSON.stringify([enabled, [...modules].sort(), [...note_folder_uuids].sort()]);
+  const mockMcpAccess = () => storeGet(mockMcpAccessKey, {enabled:false, modules:[], note_folder_uuids:[]});
+  let mockMcpReview, mockMcpSecret;
   function mockMcpCatalog(status) {
     const all = storeGet('note_folders', []);
     const counts = new Map();
@@ -3172,12 +3172,24 @@
       folders_truncated: live.length > 512,
     };
   }
-  handlers.agent_get_settings = async () => {
-    const status = mockMcpStatus();
+  function mockMcpView() {
+    const {credentialId, has_credential, write, ...scope} = mockMcpAccess();
+    const catalog = mockMcpCatalog(scope);
+    const selected = catalog.folders.filter(folder => scope.note_folder_uuids.includes(folder.uuid));
+    const ready = scope.enabled && !!credentialId;
+    const reviewKey = JSON.stringify([mcpScopeKey(scope), credentialId, selected]);
+    if (scope.enabled && selected.length === scope.note_folder_uuids.length &&
+        scope.modules.some(module => module !== 'notes' || selected.length)) {
+      if (mockMcpReview?.key !== reviewKey) mockMcpReview = {key:reviewKey, ticket:uuid()};
+    } else mockMcpReview = null;
+    const status = {...scope, has_credential:ready, trusted_writes_enabled:ready && write === true,
+      endpoint:ready ? '/mock/local-mcp.sock' : null, endpoint_error:null,
+      write_review:mockMcpReview?.ticket ?? null};
     const setup = status.endpoint ? '[mcp_servers.keyboard_helper]\ncommand = "/mock/keyboard-helper-mcp"\n' +
       `args = ["--endpoint", "${status.endpoint}"]\nenv_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]\n` : null;
-    return JSON.stringify({status, ...mockMcpCatalog(status), setup, language: storeGet('settings', {}).ui_language || 'en', platform:'linux'});
-  };
+    return {status, ...catalog, setup, language: storeGet('settings', {}).ui_language || 'en', platform:'linux'};
+  }
+  handlers.agent_get_settings = async () => JSON.stringify(mockMcpView());
   handlers.agent_set_settings = async ({settings}) => {
     const keys = ['enabled', 'modules', 'note_folder_uuids'];
     const modules = settings?.modules;
@@ -3190,7 +3202,7 @@
       throw contentError('invalid', 'Invalid MCP module or folder permissions');
     }
     if (settings.enabled) {
-      const choices = mockMcpCatalog(mockMcpStatus()).folders;
+      const choices = mockMcpCatalog(mockMcpAccess()).folders;
       if (!modules.some(module => module !== 'notes' || folders.length)) {
         throw contentError('invalid', 'Select at least one read scope');
       }
@@ -3198,21 +3210,179 @@
         throw contentError('folder_selection_changed', 'Selectable folders changed');
       }
     }
-    storeSet(mockMcpAccessKey, {...settings, has_credential: settings.enabled && mockMcpStatus().has_credential});
+    const saved = mockMcpAccess();
+    const changed = mcpScopeKey(saved) !== mcpScopeKey(settings);
+    const credentialId = settings.enabled && !(saved.write && changed) ? saved.credentialId : null;
+    if (changed) mockMcpReview = null;
+    storeSet(mockMcpAccessKey, {...settings, credentialId, write: !!credentialId && saved.write === true});
+    window.__mockSetTrustedWrites(!!credentialId && saved.write === true);
+    if (!credentialId) mockMcpSecret = null;
     return null;
   };
-  handlers.agent_rotate_credential = async () => {
-    const {endpoint, endpoint_error, ...saved} = mockMcpStatus();
+  function mockMcpIssue(write) {
+    const saved = mockMcpAccess();
     if (!saved.enabled) throw contentError('unauthorized', 'MCP access is disabled');
     const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
-    storeSet(mockMcpAccessKey, {...saved, has_credential: true});
+    const credentialId = uuid();
+    mockMcpReview = null;
+    mockMcpSecret = {token, credentialId};
+    storeSet(mockMcpAccessKey, {...saved, credentialId, write});
+    window.__mockSetTrustedWrites(write);
     return token;
+  }
+  handlers.agent_rotate_credential = async () => mockMcpIssue(false);
+  handlers.agent_rotate_write_credential = async ({review, settings}) => {
+    const {status} = mockMcpView();
+    if (!status.write_review || review !== status.write_review || !settings ||
+        mcpScopeKey(settings) !== mcpScopeKey(status)) {
+      throw contentError('review_changed', 'Saved scope or credential changed');
+    }
+    return mockMcpIssue(true);
   };
   handlers.agent_revoke_credential = async () => {
-    const {endpoint, endpoint_error, ...saved} = mockMcpStatus();
-    storeSet(mockMcpAccessKey, {...saved, has_credential: false});
+    storeSet(mockMcpAccessKey, {...mockMcpAccess(), credentialId:null, write:false});
+    window.__mockSetTrustedWrites(false);
+    mockMcpReview = mockMcpSecret = null;
     return null;
   };
+  const mcpOperations = () => storeGet('agent_mcp_history_mock', []);
+  const mcpUnread = (entries = mcpOperations()) => entries.filter(item =>
+    item.source === 'agent' && item.sequence > storeGet('agent_mcp_seen_mock', 0)).length;
+  const mcpSummary = ({revisions, ...entry}) => ({
+    ...entry, label:[...entry.label].slice(0, 200).join(''), unit_count:revisions.length,
+    undone_count:revisions.filter(unit => unit.undone_by).length,
+  });
+  const mcpSameTarget = (a,b) => a.kind === b.kind && a.uuid === b.uuid;
+  function mcpImage(kind, model) {
+    const {target, fields} = canonicalContent(kind, model);
+    const {checkboxes = [], links = [], ...body} = fields;
+    return {target, lifecycle:model.sync_status === 'deleted' ? 'deleted' : 'live',
+      fields:kind === 'task' ? body : fields,
+      children:[...checkboxes, ...(kind === 'task' ? links : [])].map(child => ({
+        target:child.target, lifecycle:'live', fields:child.fields, children:[],
+      }))};
+  }
+  function mcpCurrent(unit) {
+    try { return mcpImage(unit.target.kind, contentModel(unit.target.kind, null, unit.target.uuid)); }
+    catch { return null; }
+  }
+  function mcpUndoStatus(item, unit, current) {
+    if (item.source !== 'agent') return 'not_undoable';
+    if (unit.undone_by) return 'undone';
+    return current && JSON.stringify(current) === JSON.stringify(unit.after) ? 'available' : 'conflict';
+  }
+  function mcpEntry(entries, label, revisions, source='agent') {
+    return {sequence:(entries[0]?.sequence || 0) + 1, operation_id:uuid(), label, source,
+      created_at:now(), mutation_count:revisions.length, sync_status:'pending', revisions};
+  }
+  function mcpCommit(entries, item, models) {
+    // Validate the entire mock batch before applying any rows, then publish the same
+    // content-free notification as native. Model details stay in the local fixture.
+    for (const [table, records] of models) storeSet(table, records);
+    storeSet('agent_mcp_history_mock', [item, ...entries]);
+    const result = {operation_id:item.operation_id, targets:item.revisions.map(unit => unit.target)};
+    emitMockEvent('mock-native:agent:content-changed', result);
+    emitMockEvent('mock-native:agent:sync-state', {operation_id:item.operation_id, status:'pending'});
+    return result;
+  }
+  const mcpModels = models => Object.entries(contentTables).reduce((map, [kind, table]) => {
+    map.set(table, models.filter(item => item.kind === kind).reduce((rows, {model}) =>
+      [...rows.filter(row => row.uuid !== model.uuid), model], storeGet(table, [])));
+    if (!models.some(item => item.kind === kind)) map.delete(table);
+    return map;
+  }, new Map());
+
+  // Fixture-only writer, not a mocked renderer/MCP command. Accept local model
+  // patches and verify credentials, scope and aggregate revision before commit.
+  window.__mockCommitMcpOperation = ({label, changes}, token) => {
+    const access = mockMcpAccess();
+    if (!access.enabled || !access.credentialId || mockMcpSecret?.credentialId !== access.credentialId ||
+        !token || mockMcpSecret.token !== token) throw contentError('unauthorized', 'Credential is not active');
+    if (!access.write) throw contentError('forbidden', 'Credential is read-only');
+    if (!changes.length || changes.length > 20 || new Set(changes.map(({target}) => target.uuid)).size !== changes.length) {
+      throw contentError('invalid', 'Invalid fixture operation');
+    }
+    const models = [];
+    const revisions = changes.map(({target, expected_revision, patch, create}) => {
+      const {kind, uuid:recordUuid} = target;
+      const module = {note:'notes', task:'tasks', snippet:'snippets'}[kind];
+      if (!module || !access.modules.includes(module)) throw contentError('forbidden', 'Outside module scope');
+      const original = create ? null : contentModel(kind, null, recordUuid);
+      if (original && canonicalContent(kind, original).revision !== expected_revision) {
+        throw contentError('conflict', 'Record changed since the fixture revision');
+      }
+      if (create && storeGet(contentTables[kind], []).some(row => row.uuid === recordUuid)) {
+        throw contentError('conflict', 'UUID already exists');
+      }
+      const model = {...(original || create), ...patch, id:original?.id ?? nextId(contentTables[kind]),
+        uuid:recordUuid, updated_at:now(), sync_status:'pending'};
+      if (kind === 'note' && (!access.note_folder_uuids.includes(relationUuid('note_folders', model.folder_id)) ||
+          (original && model.folder_id !== original.folder_id))) throw contentError('forbidden', 'Outside folder scope');
+      models.push({kind, model});
+      return {target, before:original ? mcpImage(kind, original) : null, original,
+        after:mcpImage(kind, model), undone_by:null};
+    });
+    const entries = mcpOperations();
+    return mcpCommit(entries, mcpEntry(entries, label, revisions), mcpModels(models));
+  };
+  handlers.agent_list_operations = async ({before=null, limit=20}) => {
+    if ((before != null && (!Number.isInteger(before) || before <= 0)) ||
+        (limit != null && (!Number.isInteger(limit) || limit <= 0))) throw contentError('invalid', 'Invalid history page');
+    limit = Math.min(limit ?? 20, 50);
+    const all = mcpOperations();
+    const remaining = all.filter(item => before == null || item.sequence < before);
+    const entries = remaining.slice(0, limit).map(mcpSummary);
+    return JSON.stringify({entries, next_before:remaining.length > limit ? entries.at(-1).sequence : null,
+      storage_bytes:all.length ? new TextEncoder().encode(JSON.stringify(all)).length : 0, unread_count:mcpUnread(all)});
+  };
+  handlers.agent_get_operation = async ({operationId}) => {
+    const item = mcpOperations().find(entry => entry.operation_id === operationId);
+    if (!item) throw contentError('not_found', 'Operation does not exist');
+    return JSON.stringify({operation:mcpSummary(item), revisions:item.revisions.map(({target,before,after,undone_by,...unit}) => {
+      const current = mcpCurrent({target, ...unit});
+      return {target,before,after,current,undone_by,undo_status:mcpUndoStatus(item, {after,undone_by}, current)};
+    })});
+  };
+  handlers.agent_unread_count = async () => mcpUnread();
+  handlers.agent_mark_seen = async ({through}) => {
+    if (!Number.isInteger(through) || through < 0) throw contentError('invalid', 'Invalid journal sequence');
+    storeSet('agent_mcp_seen_mock', Math.max(storeGet('agent_mcp_seen_mock', 0), Math.min(through, mcpOperations()[0]?.sequence || 0)));
+    return mcpUnread();
+  };
+  function mcpUndo(operationId, target) {
+    const entries = mcpOperations();
+    const item = entries.find(entry => entry.operation_id === operationId);
+    if (!item) throw contentError('not_found', 'Operation does not exist');
+    if (item.source !== 'agent') throw contentError('already_undone', 'Redo is not supported');
+    const units = item.revisions.filter(unit => !target || mcpSameTarget(unit.target, target));
+    if (!units.length) throw contentError('not_found', 'Recovery unit does not belong to this operation');
+    if (units.some(unit => unit.undone_by)) throw contentError('already_undone', 'A recovery unit was already undone');
+    if (units.some(unit => mcpUndoStatus(item, unit, mcpCurrent(unit)) !== 'available')) {
+      throw contentError('conflict', 'Later changes prevent automatic undo');
+    }
+    const models = [];
+    const revisions = [...units].reverse().map(unit => {
+      const {kind,uuid:recordUuid} = unit.target;
+      const live = contentModel(kind, null, recordUuid);
+      const model = {...(unit.original || live), updated_at:now(), sync_status:unit.original ? 'pending' : 'deleted'};
+      models.push({kind,model});
+      const after = unit.before || {...unit.after, lifecycle:'deleted',
+        children:unit.after.children.map(child => ({...child,lifecycle:'deleted'}))};
+      if (!unit.original && kind === 'task') {
+        for (const child of unit.after.children) {
+          models.push({kind:child.target.kind, model:{...contentModel(child.target.kind, null, child.target.uuid),
+            updated_at:model.updated_at, sync_status:'deleted'}});
+        }
+      }
+      return {target:unit.target,before:unit.after,after,undone_by:null};
+    });
+    const after = mcpEntry(entries, `Undo: ${item.label}`, revisions, 'user_undo');
+    units.forEach(unit => { unit.undone_by = after.operation_id; });
+    return JSON.stringify(mcpCommit(entries, after, mcpModels(models)));
+  }
+  handlers.agent_undo_operation = async ({operationId}) => mcpUndo(operationId);
+  handlers.agent_undo_record = async ({operationId,target}) => mcpUndo(operationId,target);
+  const nativeMcpEvent = evt => ['agent:content-changed', 'agent:sync-state', 'agent:sync-pull-applied'].includes(evt);
   handlers.open_mcp_settings = async () => {
     const existing = document.querySelector('[data-mock-mcp-settings]');
     if (existing?.open) return;
@@ -3234,7 +3404,11 @@
     document.head.append(style);
     document.body.append(shell);
     const dispose = view.renderAgentSettings(root, (command, args) => window.__TAURI__.core.invoke(command, args));
-    shell.addEventListener('close', () => { dispose(); shell.remove(); style.remove(); }, { once: true });
+    shell.addEventListener('close', () => {
+      dispose(); shell.remove(); style.remove();
+      mockMcpReview = null;
+      window.dispatchEvent(new Event('focus'));
+    }, { once: true });
     shell.showModal();
   };
   handlers.delete_task_checkbox = async ({id}) => {
@@ -3329,10 +3503,22 @@
     event: {
       listen: async (evt, cb) => {
         const h = (e) => cb({ payload: e.detail });
-        window.addEventListener(evt, h);
-        return () => window.removeEventListener(evt, h);
+        const channel = nativeMcpEvent(evt) ? `mock-native:${evt}` : evt;
+        window.addEventListener(channel, h);
+        return () => window.removeEventListener(channel, h);
       },
-      emit: async () => {},
+      emit: async (evt, payload) => {
+        if (!nativeMcpEvent(evt)) return;
+        if (evt === 'agent:sync-state') {
+          const entries = mcpOperations();
+          const entry = entries.find(row => row.operation_id === payload.operation_id);
+          if (entry) {
+            entry.sync_status = payload.status;
+            storeSet('agent_mcp_history_mock', entries);
+          }
+        }
+        emitMockEvent(`mock-native:${evt}`, payload);
+      },
     },
     dialog: {
       open: async (options = {}) => {

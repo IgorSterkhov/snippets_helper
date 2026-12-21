@@ -498,9 +498,9 @@ impl SyncClient {
     ) -> Result<(HashMap<String, Vec<String>>, HashMap<String, usize>), String> {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let applied = self.apply_pull_in_transaction(&tx, computer_id, result, None)?;
+        let (names, skipped, _) = self.apply_pull_in_transaction(&tx, computer_id, result, None)?;
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(applied)
+        Ok((names, skipped))
     }
 
     pub(super) fn apply_pull_in_transaction(
@@ -509,7 +509,7 @@ impl SyncClient {
         computer_id: &str,
         result: &Value,
         verified_account: Option<&str>,
-    ) -> Result<(HashMap<String, Vec<String>>, HashMap<String, usize>), String> {
+    ) -> Result<(HashMap<String, Vec<String>>, HashMap<String, usize>, bool), String> {
         if let (Some(account),Some(changes)) = (verified_account,result.get("changes").and_then(Value::as_object)) {
             for &table in SYNCED_TABLES {
                 for row in changes.get(table).and_then(Value::as_array).into_iter().flatten() {
@@ -539,6 +539,9 @@ impl SyncClient {
         super::protection::preflight_pull(self, conn, result, verified_account)?;
         let mut pulled_names: HashMap<String, Vec<String>> = HashMap::new();
         let mut skipped_counts: HashMap<String, usize> = HashMap::new();
+        let row_changes = || conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .map_err(|e| format!("Count pull changes: {e}"));
+        let before_rows = row_changes()?;
 
         if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
             for &table in SYNCED_TABLES {
@@ -1041,13 +1044,16 @@ impl SyncClient {
             }
         }
 
+        // A nonempty response can still contain only skipped/stale rows. Count
+        // actual writes before storing the cursor, which is not content.
+        let rows_applied = row_changes()? != before_rows;
         // Save server_time as last_sync_at
         if let Some(server_time) = result.get("server_time").and_then(|v| v.as_str()) {
             queries::set_setting(conn, computer_id, "last_sync_at", server_time)
                 .map_err(|e| format!("save last_sync_at: {e}"))?;
         }
 
-        Ok((pulled_names, skipped_counts))
+        Ok((pulled_names, skipped_counts, rows_applied))
     }
 
     fn truncate_display_name(val: &str) -> String {

@@ -295,12 +295,11 @@ function buildCollapsedBody(task, ctx) {
   // Dynamic max-height based on setting (default 10 items × 26px).
   applyMaxHeight(body);
 
-  // Render synchronously if data is cached (preloaded by renderTaskList),
-  // otherwise show placeholder and load asynchronously.  Synchronous render
-  // is critical for grid layout — WebView2 does not reflow grid rows when
-  // card content changes after first paint.
-  if (checkboxCache.has(task.id)) {
-    renderCheckboxes(body, task, checkboxCache.get(task.id), ctx, { editable: true });
+  // Use the witnessed aggregate first, including after a per-card MCP refresh.
+  // Synchronous rendering also keeps initial WebView2 card heights stable.
+  const items = taskEntry(task.id) ? taskCheckboxes(task.id) : checkboxCache.get(task.id);
+  if (items) {
+    renderCheckboxes(body, task, items, ctx, { editable: true });
     renderCollapsedLinkShelf(body, task, ctx);
   } else {
     const ph = el('div', { text: '…', style: 'padding:8px 12px;color:var(--text-muted);font-style:italic' });
@@ -322,7 +321,7 @@ function renderCollapsedLinkShelf(body, task, ctx) {
   const settings = ctx.state?.collapsedLinks || {};
   if (!settings.enabled) return;
 
-  const cached = taskLinkCache.get(task.id);
+  const cached = taskEntry(task.id) ? taskLinks(task.id) : taskLinkCache.get(task.id);
   if (cached) {
     appendCollapsedLinkShelf(body, task, ctx, cached);
     return;

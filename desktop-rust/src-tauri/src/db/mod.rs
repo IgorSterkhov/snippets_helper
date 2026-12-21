@@ -620,6 +620,22 @@ pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
             CHECK ((credential_id IS NULL AND secret_hash IS NULL) OR
                    (credential_id IS NOT NULL AND secret_hash IS NOT NULL AND length(secret_hash)=32))
         );
+        CREATE TABLE IF NOT EXISTS agent_mcp_write_grant (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            profile_uuid TEXT NOT NULL,
+            computer_id TEXT NOT NULL,
+            credential_id TEXT NOT NULL,
+            modules TEXT NOT NULL,
+            note_folders TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_journal_seen (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            sequence INTEGER NOT NULL CHECK(sequence>=0)
+        );
+        CREATE TABLE IF NOT EXISTS agent_journal_sync (
+            operation_id TEXT PRIMARY KEY REFERENCES agent_operations(operation_id),
+            status TEXT NOT NULL CHECK(status IN ('paused','failed','completed'))
+        );
         CREATE TABLE IF NOT EXISTS agent_backups (
             day TEXT PRIMARY KEY,
             profile_uuid TEXT NOT NULL,
@@ -872,8 +888,11 @@ mod tests {
 
         let expected = vec![
             "agent_backups",
+            "agent_journal_seen",
+            "agent_journal_sync",
             "agent_local_profile",
             "agent_mcp_access",
+            "agent_mcp_write_grant",
             "agent_operations",
             "agent_owner_bindings",
             "agent_revisions",

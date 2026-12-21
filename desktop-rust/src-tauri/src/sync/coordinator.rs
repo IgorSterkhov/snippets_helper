@@ -45,6 +45,7 @@ impl Coordinator {
         }
     }
 
+    #[cfg(test)]
     async fn execute<T: Transport>(
         &self,
         db: &Mutex<Connection>,
@@ -52,6 +53,18 @@ impl Coordinator {
         mode: Mode,
         codec: &SyncClient,
         transport: &T,
+    ) -> Result<Value, String> {
+        self.execute_observing_pending_pull(db, session, mode, codec, transport, || {}).await
+    }
+
+    async fn execute_observing_pending_pull<T: Transport>(
+        &self,
+        db: &Mutex<Connection>,
+        session: Session,
+        mode: Mode,
+        codec: &SyncClient,
+        transport: &T,
+        on_pending_pull: impl FnOnce(),
     ) -> Result<Value, String> {
         let _permit = self
             .admission
@@ -324,7 +337,7 @@ impl Coordinator {
         let mut response = transport
             .request("/v1/sync/pull", Some(json!({"last_sync_at":cursor})))
             .await?;
-        let (names, skipped, pending, deferred, conflict, paused, proof) =
+        let (names, skipped, rows_applied, pending, deferred, conflict, paused, proof) =
             transaction(db, |conn| {
                 check_verified(conn)?;
                 if response
@@ -454,7 +467,7 @@ impl Coordinator {
                 let pending = pending_rows
                     .keys()
                     .any(|t| super::protection::protected_table(t));
-                let (names, skipped) = codec.apply_pull_in_transaction(
+                let (names, skipped, rows_applied) = codec.apply_pull_in_transaction(
                     conn,
                     &session.computer_id,
                     &response,
@@ -475,6 +488,7 @@ impl Coordinator {
                 Ok((
                     names,
                     skipped,
+                    rows_applied,
                     pending,
                     deferred_message(conn)?,
                     conflict.or_else(|| {
@@ -491,11 +505,15 @@ impl Coordinator {
         if let Some(message) = conflict {
             return Err(message);
         }
-        if let Some(message) = deferred {
+        let pending_message = deferred.or_else(|| pending.then(||
+            "Sync pending: unrelated remote changes were applied, but in-flight local edits still need synchronization".into()));
+        if let Some(message) = pending_message {
+            // This transaction has committed and released the DB lock. The
+            // caller may refresh views without concluding that its work synced.
+            if rows_applied {
+                on_pending_pull();
+            }
             return Err(message);
-        }
-        if pending {
-            return Err("Sync pending: unrelated remote changes were applied, but in-flight local edits still need synchronization".into());
         }
         let mut pull = named_result("pulled", names);
         pull["skipped"] = serde_json::to_value(skipped).map_err(|e| e.to_string())?;
@@ -817,12 +835,21 @@ pub(crate) async fn request(
     computer_id: &str,
     mode: Mode,
 ) -> Result<Value, String> {
+    request_observing_pending_pull(db, computer_id, mode, || {}).await
+}
+
+pub(crate) async fn request_observing_pending_pull(
+    db: &Mutex<Connection>,
+    computer_id: &str,
+    mode: Mode,
+    on_pending_pull: impl FnOnce(),
+) -> Result<Value, String> {
     static COORDINATOR: OnceLock<Coordinator> = OnceLock::new();
     let session = transaction(db, |conn| Session::capture(conn, computer_id))?;
     let client = SyncClient::from_session(&session)?;
     COORDINATOR
         .get_or_init(Coordinator::new)
-        .execute(db, session, mode, &client, &client)
+        .execute_observing_pending_pull(db, session, mode, &client, &client, on_pending_pull)
         .await
 }
 

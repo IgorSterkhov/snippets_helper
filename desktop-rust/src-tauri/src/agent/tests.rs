@@ -199,7 +199,7 @@ fn invalid_patch_missing_revision_and_late_conflict_leave_entire_group_unchanged
     assert_eq!(f.apply(&req).unwrap_err().code, "conflict");
     let mut req = f.note_update("Missing");
     req.mutations[0].target.uuid = Uuid::new_v4().to_string();
-    assert_eq!(f.apply(&req).unwrap_err().code, "not_found");
+    assert_eq!(f.apply(&req).unwrap_err().code, "forbidden");
 }
 
 #[test]
@@ -455,6 +455,21 @@ fn group_mutation_byte_and_persistent_rate_limits_have_boundaries() {
     assert_eq!(f.apply(&request).unwrap_err().code, "rate_limit");
     f.policy.credential_id = "other-credential".into();
     f.apply(&request).unwrap();
+}
+
+#[test]
+fn skipped_undo_marker_rolls_back_restoration() {
+    let mut conn = crate::db::init_test_db();
+    let target = RecordRef { kind: RecordKind::Snippet, uuid: uuid::Uuid::new_v4().to_string() };
+    let policy = AccessPolicy { enabled: true, credential_id: "fixture".into(), modules: vec!["snippets".into()], note_folder_uuids: vec![] };
+    let result = apply_group(&mut conn, &policy, &WriteGroup {
+        request_id: uuid::Uuid::new_v4().to_string(), label: "test".into(),
+        mutations: vec![Mutation { target: target.clone(), expected_revision: None, create: true, fields: serde_json::json!({"name":"Recovery", "value":"text"}) }],
+    }).unwrap();
+    conn.execute_batch("CREATE TRIGGER skip_undo BEFORE UPDATE OF undone_by ON agent_revisions BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert_eq!(undo_operation(&mut conn, &result.operation_id).unwrap_err().code, "storage");
+    assert_eq!(get_record(&conn, &target).unwrap().fields["value"], "text");
+    assert_eq!(list_history(&conn, None, None).unwrap().entries.len(), 1);
 }
 
 #[test]

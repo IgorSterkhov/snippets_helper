@@ -547,6 +547,30 @@ async def run_tests():
         await wait_until(cdp, "!document.querySelector('.help-overlay')", timeout=3)
     await check('T2b Help changelog shows frontend OTA notes', t2b_help_changelog_shows_frontend_ota_notes)
 
+    async def t2b1_help_mcp_languages():
+        original = await cdp.eval("window.__TAURI__.core.invoke('get_setting', {key:'ui_language'})")
+        try:
+            for lang, sections in [('en', [('Local MCP: connection', ['Open MCP settings', 'Codex Desktop', 'saved credential']),
+                                            ('Local MCP: trusted changes', ['Activity journal', 'delete', 'publish']),
+                                            ('Local MCP: recovery and sharing', ['UTC', 'agent-backups', 'Telegra.ph'])]),
+                                   ('ru', [('Локальный MCP: подключение', ['Открыть настройки MCP', 'Codex Desktop', 'сохранённый ключ']),
+                                           ('Локальный MCP: доверенные изменения', ['Журнал изменений', 'удалять', 'публиковать']),
+                                           ('Локальный MCP: копии и публикация', ['UTC', 'agent-backups', 'Telegra.ph'])])]:
+                await cdp.eval(f"window.__TAURI__.core.invoke('set_setting', {{key:'ui_language', value:{json.dumps(lang)}}})")
+                await cdp.eval("document.querySelector('.tab-btn[title=\"Help\"]').click()")
+                await wait_until(cdp, "!!document.querySelector('.help-overlay')", timeout=3)
+                blocks = await cdp.eval("""[...document.querySelectorAll('.help-body .help-feature')].filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible').map(e => ({name:e.querySelector('.help-feature-name').innerText, text:e.querySelector('.help-feature-desc').innerText}))""")
+                for name, terms in sections:
+                    matches = [block for block in blocks if block['name'] == name]
+                    assert len(matches) == 1, f'{lang} Help missing visible section {name}'
+                    for term in terms:
+                        assert term in matches[0]['text'], f'{lang} {name} missing {term}'
+                await cdp.eval("document.querySelector('.help-close-btn').click()")
+        finally:
+            await cdp.eval("document.querySelector('.help-close-btn')?.click()")
+            await cdp.eval(f"window.__TAURI__.core.invoke('set_setting', {{key:'ui_language', value:{json.dumps(original or 'en')}}})")
+    await check('T2b1 Help MCP visible sections RU and EN', t2b1_help_mcp_languages)
+
     # ── T2b2: Settings modal keeps stable layout ─────────────
     async def t2b2_settings_modal_layout_stable():
         await cdp.eval("""
@@ -7730,6 +7754,7 @@ async def run_tests():
           await window.__mockSetTrustedWrites(true);
           return { id: snippet.id, uuid: snippet.uuid };
         })()""", await_promise=True)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=shortcuts]')", timeout=5)
         await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"shortcuts\"]').click()")
         await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'delete guarded')", timeout=5)
         await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'delete guarded').click()")
@@ -9136,6 +9161,7 @@ async def run_tests():
           });
           return { first, second };
         })()""", await_promise=True)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=notes]')", timeout=5)
         await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
         await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'Inbox')", timeout=5)
         await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'Inbox').click()")
@@ -9251,6 +9277,7 @@ async def run_tests():
           });
           return { folder, first };
         })()""", await_promise=True)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=notes]')", timeout=5)
         await cdp.eval("document.querySelector('.tab-btn[data-tab-id=\"notes\"]').click()")
         await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent.trim() === 'folder navigation coherent A')", timeout=5)
         await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent.trim() === 'folder navigation coherent A').click()")
@@ -11166,6 +11193,1038 @@ async def run_tests():
         })()""")
         assert result == 'ok', result
     await check('T79 MCP setup revalidates the view and offers manual copy fallback', t79_mcp_setup_copy_rechecks_view)
+
+    async def mcp_wsl_browser_case(scenario):
+        # Match the native setup_for wire format; only the native IPC and OS
+        # clipboard boundaries are replaced. All interactions use the real DOM.
+        return await cdp.eval(r"""(async () => {
+          const {renderAgentSettings} = await import('./mcp-settings/view.js');
+          const root = document.createElement('dialog');
+          document.body.append(root);
+          root.showModal();
+          const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+          const id = name => root.querySelector('[data-testid=mcp-' + name + ']');
+          const path = "D:\\Program Files\\Блокнот & $'` (🦀)\\keyboard-helper-mcp.exe";
+          const pipe = '\\\\.\\pipe\\keyboard-helper-mcp-b7dc58ca-05b5-4207-8d25-039111e5f188';
+          const setupFor = (command, endpoint) => '[mcp_servers.keyboard_helper]\n'
+            + 'command = ' + JSON.stringify(command) + '\n'
+            + 'args = ["--endpoint", ' + JSON.stringify(endpoint) + ']\n'
+            + 'env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]\n';
+          const view = {
+            status: {enabled:true,has_credential:true,endpoint:pipe,endpoint_error:null,modules:['tasks'],note_folder_uuids:[]},
+            setup:setupFor(path, pipe), folders:[], folders_truncated:false, platform:'windows', language:'ru',
+          };
+          const token = 'ab'.repeat(32);
+          let defer = false, finishCheck, clipboardFails = false;
+          const writes = [];
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable:true,
+            value:{
+              writeText:async text => {writes.push(text); if (clipboardFails) throw Error('Clipboard unavailable');},
+              get readText() {throw Error('The renderer must not read the clipboard');},
+            },
+          });
+          const dispose = renderAgentSettings(root, async command => {
+            if (command === 'agent_rotate_credential') return token;
+            if (command !== 'agent_get_settings') throw Error('Unexpected native call: ' + command);
+            if (defer) return new Promise(resolve => {finishCheck = () => resolve(JSON.stringify(view));});
+            return JSON.stringify(view);
+          });
+          try {
+            await tick();
+          """ + scenario + """
+          } finally {
+            dispose();
+            root.remove();
+            delete navigator.clipboard;
+          }
+        })()""")
+
+    async def t80_mcp_wsl_setup_copy():
+        result = await mcp_wsl_browser_case(r"""
+            const native = id('client-native'), wsl = id('client-wsl');
+            if (!native?.checked || !wsl || wsl.checked || id('setup')?.value !== view.setup)
+              return {error:'missing Windows choices or native default'};
+            if (native.type !== 'radio' || wsl.type !== 'radio' || !native.name || native.name !== wsl.name ||
+                !native.labels[0]?.textContent.includes('Windows') || !wsl.labels[0]?.textContent.includes('WSL2') ||
+                !wsl.closest('fieldset')?.querySelector('legend')?.textContent.includes('Codex'))
+              return {error:'client selection is not an accessible radio group'};
+            wsl.focus();
+            wsl.click();
+            if (document.activeElement !== id('client-wsl') || !id('client-wsl').checked || id('client-native').checked)
+              return {error:'client selection lost focus or did not switch'};
+            if (!root.textContent.includes('~/.codex/config.toml') || !root.textContent.includes('Bash') ||
+                !root.textContent.includes('interop')) return {error:'WSL prerequisites or session-only instructions missing'};
+            id('issue').click();
+            id('confirm').click();
+            await tick();
+            id('token-reveal').click();
+            if (id('token')?.value !== token) return {error:'test could not obtain a key'};
+            const shown = id('setup')?.value;
+            id('copy-setup').click();
+            await tick();
+            if (writes.length !== 1 || writes[0] !== shown || shown.includes(token))
+              return {error:'clipboard did not receive only the displayed, secret-free WSL configuration'};
+            id('client-native').click();
+            if (id('setup')?.value !== view.setup) return {error:'native configuration changed'};
+            view.platform = 'linux';
+            view.language = 'en';
+            id('refresh').click();
+            await tick();
+            if (id('client-native') || id('client-wsl')) return {error:'non-Windows client chooser visible'};
+            if (!root.textContent.includes('Bash or Zsh')) return {error:'native Unix instructions changed'};
+            return {shown};
+        """)
+        assert 'error' not in result, result
+        table, command, args, allowlist, environment = result['shown'].splitlines()
+        assert table == '[mcp_servers.keyboard_helper]'
+        assert command == 'command = "/bin/sh"'
+        assert args.startswith('args = ')
+        mode, script, name, path, pipe = json.loads(args.removeprefix('args = '))
+        assert (mode, name) == ('-c', 'keyboard-helper-mcp')
+        assert script == ('helper=$(/usr/bin/wslpath -u "$1") || exit 1; '
+                          'case "$helper" in /*) exec "$helper" --endpoint "$2";; *) exit 1;; esac')
+        assert path == r"D:\Program Files\Блокнот & $'` (🦀)\keyboard-helper-mcp.exe"
+        assert pipe == r'\\.\pipe\keyboard-helper-mcp-b7dc58ca-05b5-4207-8d25-039111e5f188'
+        assert allowlist == 'env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]'
+        assert environment == 'env = { WSLENV = "KEYBOARD_HELPER_MCP_TOKEN/w" }'
+    await check('T80 MCP WSL2 copies the installed Windows helper and exact pipe without a credential', t80_mcp_wsl_setup_copy)
+
+    async def t81_mcp_wsl_invalid_setup():
+        result = await mcp_wsl_browser_case(r"""
+            if (!id('client-wsl')) return 'WSL2 choice is missing';
+            id('client-wsl').click();
+            const unchanged = view.setup;
+            for (const [label, invalid] of [
+              ['missing setup', null],
+              ['wrong program', setupFor('D:\\Other\\program.exe', pipe)],
+              ['drive-relative path', setupFor('D:keyboard-helper-mcp.exe', pipe)],
+              ['network path', setupFor('\\\\server\\share\\keyboard-helper-mcp.exe', pipe)],
+              ['path with control character', setupFor('D:\\bad\u0000\\keyboard-helper-mcp.exe', pipe)],
+              ['pipe mismatch', setupFor(path, pipe.replace('b7dc58ca', 'a7dc58ca'))],
+              ['non-native args', unchanged.replace('--endpoint', '--other')],
+              ['extra env', unchanged + 'env = { KEYBOARD_HELPER_MCP_TOKEN = "private" }\n'],
+            ]) {
+              view.setup = invalid;
+              id('refresh').click();
+              await tick();
+              if (!id('client-wsl')?.checked) return label + ': reset the local platform choice';
+              if (id('setup') || id('copy-setup') && !id('copy-setup').disabled)
+                return label + ': still offers setup';
+            }
+            view.status.endpoint = pipe + '-invalid';
+            view.setup = setupFor(path, view.status.endpoint);
+            id('refresh').click();
+            await tick();
+            return !id('setup') && !writes.length ? 'ok' : 'matched a non-canonical pipe name';
+        """)
+        assert result == 'ok', result
+    await check('T81 MCP WSL2 fails closed for missing or incompatible native setup', t81_mcp_wsl_invalid_setup)
+
+    async def t82_mcp_wsl_copy_rechecks_choice():
+        result = await mcp_wsl_browser_case(r"""
+            if (!id('client-wsl')) return 'WSL2 choice is missing';
+            id('client-wsl').click();
+            defer = true;
+            id('copy-setup').click();
+            id('client-native').click();
+            id('client-wsl').click();
+            finishCheck();
+            await tick();
+            if (writes.length) return 'copied despite a platform edit and revert during revalidation';
+            id('copy-setup').click();
+            view.platform = 'linux';
+            finishCheck();
+            await tick();
+            if (writes.length || id('client-wsl') || !id('error').textContent)
+              return 'copied despite a changed native platform';
+            view.platform = 'windows';
+            defer = false;
+            id('refresh').click();
+            await tick();
+            id('client-wsl').click();
+            clipboardFails = true;
+            id('copy-setup').click();
+            await tick();
+            const input = id('setup');
+            return writes.length === 1 && writes[0] === input.value && document.activeElement === input &&
+              input.selectionStart === 0 && input.selectionEnd === input.value.length ? 'ok' : 'manual fallback did not select WSL setup';
+        """)
+        assert result == 'ok', result
+    await check('T82 MCP WSL2 revalidates the client choice and selects text if clipboard is unavailable', t82_mcp_wsl_copy_rechecks_choice)
+
+    async def mcp_scenario(script):
+        return await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const { renderAgentSettings } = await import('./mcp-settings/view.js');
+          const shell = document.createElement('dialog');
+          const root = document.createElement('main');
+          shell.append(root);
+          document.body.append(shell);
+          shell.showModal();
+          const id = name => root.querySelector('[data-testid=mcp-' + name + ']');
+          const wait = async (test, label) => {
+            for (let i = 0; i < 80; i++) {
+              const found = test();
+              if (found) return found;
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            throw Error('Timed out: ' + label);
+          };
+          const click = async name => (await wait(() => id(name) && !id(name).disabled && id(name), name)).click();
+          const demand = (yes, label) => { if (!yes) throw Error(label); };
+          const read = async () => JSON.parse(await invoke('agent_get_settings'));
+          const save = settings => invoke('agent_set_settings', {settings});
+          const config = {enabled: true, modules: ['snippets'], note_folder_uuids: []};
+          const list = async () => JSON.parse(await invoke('agent_list_operations', {before: null, limit: 20}));
+          const originalLanguage = await invoke('get_setting', {key: 'ui_language'});
+          await invoke('set_setting', {key: 'ui_language', value: 'en'});
+          await save({...config, enabled: false});
+          const stop = renderAgentSettings(root, invoke);
+          try {
+        """ + script + """
+            return 'ok';
+          } catch (reason) { return reason?.message || String(reason); }
+          finally {
+            stop(); shell.close(); shell.remove();
+            await save({...config, enabled: false});
+            await invoke('set_setting', {key: 'ui_language', value: originalLanguage || 'en'});
+            window.dispatchEvent(new Event('focus'));
+          }
+        })()""", await_promise=True)
+
+    async def t83_mcp_trusted_review():
+        result = await mcp_scenario("""
+          await click('module-snippets');
+          // The disabled fixture can already have a saved Snippets selection.
+          if (!id('module-snippets').checked) await click('module-snippets');
+          await click('enable');
+          await click('issue');
+          await wait(() => id('token-reveal'), 'read key issued');
+          demand(id('rights')?.textContent === 'READ ONLY', 'read issuance unexpectedly granted writes');
+          await click('issue-write');
+          demand(id('confirm')?.closest('dialog').textContent.includes('Snippets'), 'confirmation omitted saved scope');
+          demand(!(await read()).status.trusted_writes_enabled, 'write access before confirmation');
+          await save({...config, modules: ['tasks']});
+          await click('confirm');
+          await wait(() => id('error') && !id('error').hidden, 'superseded review error');
+          demand(!(await read()).status.trusted_writes_enabled && !id('token-reveal'), 'stale confirmation granted or revealed a key');
+          await click('issue-write');
+          demand(id('confirm').closest('dialog').textContent.includes('Tasks'), 'stale scopes shown after review failure');
+          await click('confirm');
+          await wait(() => id('rights')?.textContent === 'READ + WRITE', 'trusted grant confirmed');
+          await click('token-reveal');
+          demand(id('setup')?.value.includes('KEYBOARD_HELPER_MCP_TOKEN') && !id('setup').value.includes(id('token').value), 'key leaked into setup');
+          await click('issue');
+          await click('confirm');
+          await wait(() => id('rights')?.textContent === 'READ ONLY', 'explicit downgrade');
+          await click('issue-write');
+          await click('confirm');
+          await wait(() => id('rights')?.textContent === 'READ + WRITE', 'second grant');
+          await click('module-snippets');
+          await click('save-scope');
+          await wait(() => id('rights')?.textContent !== 'READ + WRITE', 'scope save revokes the grant');
+          demand(!(await read()).status.has_credential && !id('token-reveal'), 'scope save retained the old write credential');
+          await click('disable');
+          await click('confirm');
+          await click('history');
+          await wait(() => id('history-mark-seen'), 'journal still available after disable');
+        """)
+        assert result == 'ok', result
+    await check('T83 MCP trusted review, explicit downgrade, stale scope and revocation', t83_mcp_trusted_review)
+
+    async def t84_mcp_trusted_journal():
+        result = await mcp_scenario("""
+          await save(config);
+          const oldToken = await invoke('agent_rotate_credential');
+          await click('refresh');
+          await click('issue-write'); await click('confirm');
+          await click('token-reveal');
+          const issued = id('token').value;
+          const create = name => invoke('create_shortcut', {name, value:'saved before 📁', description:'', links: '[]'});
+          const [first, second] = [await create('History test one'), await create('History test two')];
+          const change = async (row, value) => ({
+            target: {kind: 'snippet', uuid: row.uuid},
+            expected_revision: (await invoke('get_content_snapshot', {kind:'snippet', id:row.id})).record.revision,
+            patch: {value},
+          });
+          const commit = (label, changes, token=issued) => window.__mockCommitMcpOperation({label, changes}, token);
+          const rejected = async (run, code) => {
+            try { await run(); } catch (reason) { return reason.code === code; }
+            return false;
+          };
+          const original = await change(first, 'changed version <svg onload=alert(1)>');
+          demand(await rejected(() => commit('stale key', [original], oldToken), 'unauthorized'), 'superseded key still works');
+          for (let n = 0; n < 21; n++) await commit('older entry ' + n, [await change(second, String(n))]);
+          const originalSecond = await change(second, 'second revision');
+          const label = '<img src=x onerror=alert(1)> Группа';
+          const operation = await commit(label, [original, originalSecond]);
+          demand(await rejected(() => commit('stale revision', [original]), 'conflict'), 'stale revision was accepted');
+          await click('revoke'); await click('confirm');
+          await wait(() => !id('revoke') && !id('token'), 'revocation');
+          demand(await rejected(() => commit('revoked key', [{...original, patch:{value:'bad'}}]), 'unauthorized'), 'revoked key still works');
+          await click('history');
+          const row = () => [...root.querySelectorAll('[data-testid=mcp-history-entry]')]
+            .find(node => node.dataset.operationId === operation.operation_id);
+          await wait(row, 'operation in first page');
+          demand(row().textContent.includes(label) && !row().querySelector('img'), 'untrusted group label rendered as HTML');
+          demand(root.querySelectorAll('[data-testid=mcp-history-entry]').length === 20, 'journal page exceeded 20 rows');
+          await click('history-more');
+          await wait(() => root.querySelectorAll('[data-testid=mcp-history-entry]').length >= 22, 'older entries appended');
+          await click('history-mark-seen');
+          await wait(() => id('history-mark-seen')?.disabled, 'seen count committed');
+          demand((await list()).unread_count === 0, 'mark seen did not clear displayed unread rows');
+          row().click();
+          await wait(() => id('history-detail')?.textContent.includes('changed version'), 'saved before/after');
+          demand(id('history-detail').textContent.includes('<svg onload=alert(1)>') && !id('history-detail').querySelector('svg'),
+            'untrusted snapshot content rendered as HTML');
+          demand(id('history-detail').textContent.includes('saved before 📁'), 'before snapshot missing');
+          await click('history-undo-operation');
+          await invoke('update_shortcut', {id:second.id, name:second.name, value:'newer user edit', description:'', links:'[]'});
+          await click('confirm');
+          await wait(() => id('history-detail')?.textContent.includes('newer user edit'), 'live three-way conflict');
+          demand(id('history-error')?.textContent.includes('conflict'), 'undo conflict is not persistent');
+          demand(id('history-undo-operation').disabled &&
+            (await invoke('get_content_snapshot',{kind:'snippet',id:first.id})).model.value === original.patch.value,
+            'group conflict applied a partial restore');
+          await click('history-undo-record');
+          await click('confirm');
+          await wait(() => id('history-detail')?.textContent.includes('Undone'), 'individual undo result');
+          demand((await invoke('get_content_snapshot',{kind:'snippet',id:first.id})).model.value === 'saved before 📁', 'record not restored');
+          demand(id('history-undo-operation').disabled, 'partial group is undoable');
+          await click('history-back');
+          demand(document.activeElement === row(), 'back did not restore the selected activity row');
+          await click('history-refresh');
+          await wait(() => root.querySelector('[data-testid=mcp-history-entry]')?.textContent.includes('User undo'), 'undo operation appears in the list');
+          await click('history-entry');
+          await wait(() => id('history-detail')?.textContent.includes('Cannot undo'), 'undo operation is not redoable');
+          demand(id('history-undo-operation').disabled, 'undo operation offered redo');
+        """)
+        assert result == 'ok', result
+    await check('T84 MCP trusted journal paging, literal snapshots, conflict and individual undo', t84_mcp_trusted_journal)
+
+    async def t85_mcp_activity_events():
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, "!!document.querySelector('.tab-btn[data-tab-id=notes]')", timeout=5)
+        fixture = await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const folder = await invoke('create_note_folder',{name:'MCP event folder',sortOrder:0});
+          await invoke('agent_set_settings', {settings:{enabled:true, modules:['notes'], note_folder_uuids:[folder.uuid]}});
+          const first = await invoke('create_note', {folderId:folder.id, title:'MCP event editor', content:'before event'});
+          const other = await invoke('create_note', {folderId:folder.id, title:'MCP unrelated note', content:'unrelated'});
+          return {first,other};
+        })()""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=notes]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'MCP event folder')", timeout=5)
+
+        async def open_editor():
+            await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .folder-name')].some(x => x.textContent.trim() === 'MCP event folder')", timeout=5)
+            await cdp.eval("[...document.querySelectorAll('#panel-notes .folder-name')].find(x => x.textContent.trim() === 'MCP event folder').click()")
+            await wait_until(cdp, "[...document.querySelectorAll('#panel-notes .note-card-title')].some(x => x.textContent === 'MCP event editor')")
+            await cdp.eval("[...document.querySelectorAll('#panel-notes .note-card-title')].find(x => x.textContent === 'MCP event editor').click()")
+            await wait_until(cdp, "document.querySelector('#panel-notes .note-title-input')?.value === 'MCP event editor'", timeout=6)
+            await cdp.eval("[...document.querySelectorAll('#panel-notes .note-toolbar button')].find(x => x.textContent === 'Edit')?.click()")
+            await wait_until(cdp, "!!document.querySelector('#panel-notes .note-content-input')")
+
+        async def emit(uuid, operation, status=False):
+            command = 'agent:sync-state' if status else 'agent:content-changed'
+            payload = {'operation_id': operation}
+            payload.update({'status': 'completed'} if status else {'targets': [{'kind':'note', 'uuid':uuid}]})
+            await cdp.eval(f"window.__TAURI__.event.emit({json.dumps(command)}, {json.dumps(payload)})", await_promise=True)
+
+        await open_editor()
+        await cdp.eval("""(() => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.focus(); input.setSelectionRange(3, 5);
+          window.__mcpPriorInput = input;
+          window.__mcpEvents = 0;
+          window.addEventListener('agent:content-changed', () => window.__mcpEvents++);
+        })()""")
+        unrelated_op = '11111111-1111-4111-8111-111111111111'
+        await emit(fixture['other']['uuid'], unrelated_op)
+        await emit(fixture['other']['uuid'], unrelated_op)
+        await emit(fixture['other']['uuid'], unrelated_op, True)
+        await wait_until(cdp, 'window.__mcpEvents > 0', timeout=2)
+        await asyncio.sleep(.2)
+        assert await cdp.eval("""window.__mcpEvents === 1 && document.activeElement === window.__mcpPriorInput
+          && window.__mcpPriorInput.selectionStart === 3 && window.__mcpPriorInput.selectionEnd === 5""")
+
+        await cdp.eval("""(async () => {
+          const invoke=window.__TAURI__.core.invoke;
+          const {status}=JSON.parse(await invoke('agent_get_settings'));
+          const token=await invoke('agent_rotate_write_credential',{review:status.write_review,settings:{
+            enabled:status.enabled,modules:status.modules,note_folder_uuids:status.note_folder_uuids}});
+          const target=%s;
+          const base=await invoke('get_content_snapshot',target);
+          window.__mockCommitMcpOperation({label:'Live test',changes:[{target,expected_revision:base.record.revision,
+            patch:{content:'fresh committed note'}}]},token);
+        })()""" % json.dumps({'kind':'note','uuid':fixture['first']['uuid']}), await_promise=True)
+        await wait_until(cdp, "document.querySelector('#panel-notes .note-content-input')?.value === 'fresh committed note'")
+        await wait_until(cdp, "!document.querySelector('[data-testid=mcp-activity]')?.hidden && document.querySelector('[data-testid=mcp-activity]')?.textContent.includes('1')")
+        assert await cdp.eval("document.activeElement?.classList.contains('note-content-input') && document.activeElement.selectionStart === 3")
+        await cdp.eval("document.querySelector('[data-testid=mcp-activity]').click()")
+        await wait_until(cdp, "!!document.querySelector('[data-mock-mcp-settings][open] [data-testid=mcp-history]')")
+        await cdp.eval("document.querySelector('[data-testid=mcp-history]').click()")
+        await wait_until(cdp, "document.querySelector('[data-testid=mcp-history-mark-seen]')?.disabled === false")
+        await cdp.eval("document.querySelector('[data-testid=mcp-history-mark-seen]').click()")
+        await wait_until(cdp, "document.querySelector('[data-testid=mcp-history-mark-seen]')?.disabled === true")
+        await cdp.eval("document.querySelector('[data-mock-mcp-settings]').close()")
+        await wait_until(cdp, "document.querySelector('[data-testid=mcp-activity]')?.hidden === true")
+
+        detached = TEST_URL + '?standalone=1&module=notes'
+        await cdp.send('Page.navigate', url=detached)
+        await open_editor()
+        await cdp.eval("""(async () => {
+          const input = document.querySelector('#panel-notes .note-content-input');
+          input.value = 'local detached draft';
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          input.focus(); input.setSelectionRange(6,6);
+          window.__mcpPriorInput=input;
+          const invoke = window.__TAURI__.core.invoke;
+          const {model,record} = await invoke('get_content_snapshot',{kind:'note',id:%d});
+          await invoke('update_note',{id:model.id,title:model.title,content:'another committed change',expectedRevision:record.revision});
+        })()""" % fixture['first']['id'], await_promise=True)
+        assert await cdp.eval("!document.querySelector('[data-testid=mcp-activity]')")
+        await emit(fixture['first']['uuid'], '22222222-2222-4222-8222-222222222222')
+        await wait_until(cdp, "document.querySelector('.note-editor-conflict')?.textContent.includes('changed elsewhere')")
+        assert await cdp.eval("document.activeElement === window.__mcpPriorInput && document.activeElement.value === 'local detached draft' && document.activeElement.selectionStart === 6")
+        await cdp.eval("localStorage.clear()")
+        await cdp.send('Page.navigate', url=TEST_URL)
+    await check('T85 MCP activity events refresh without resetting drafts or cursor', t85_mcp_activity_events)
+
+    async def t86_mcp_seen_watermark():
+        result = await mcp_scenario("""
+          await save(config);
+          await click('refresh');
+          await click('issue-write'); await click('confirm'); await click('token-reveal');
+          const token = id('token').value;
+          const first = await invoke('create_shortcut', {name:'Existing for group recovery',value:'before',description:'',links:'[]'});
+          const target = {kind:'snippet',uuid:first.uuid};
+          const newTarget = {kind:'snippet',uuid:crypto.randomUUID()};
+          const base = await invoke('get_content_snapshot',target);
+          const commit = (label, changes) => window.__mockCommitMcpOperation({label,changes},token);
+          const group = commit('Group with a new record',[
+            {target,expected_revision:base.record.revision,patch:{value:'after'}},
+            {target:newTarget,create:{name:'New in group',value:'created',description:'',links:'[]'}},
+          ]);
+          await click('history');
+          await wait(() => id('history-entry')?.dataset.operationId === group.operation_id, 'group displayed');
+          const later = {kind:'snippet',uuid:crypto.randomUUID()};
+          commit('Arrived while viewing', [{target:later,create:{name:'Unseen',value:'new',description:'',links:'[]'}}]);
+          id('history-mark-seen').focus();
+          await click('history-mark-seen');
+          await wait(() => id('history-refresh')?.disabled === false, 'mark seen finished');
+          demand(id('history-mark-seen').disabled, 'seen control offered the same watermark again');
+          demand(document.activeElement === id('history-refresh'), 'keyboard focus lost after mark seen');
+          demand((await list()).unread_count === 1, 'the unseen newer entry was marked read');
+          await click('history-refresh');
+          await wait(() => id('history-mark-seen')?.disabled === false, 'new page can be marked seen');
+          root.querySelector('[data-operation-id="' + group.operation_id + '"]').click();
+          await click('history-undo-operation');
+          demand(id('confirm').closest('dialog').textContent.includes('will be deleted'), 'creation consequence was not explained');
+          await click('confirm');
+          await wait(() => id('history-detail')?.textContent.includes('Undone'), 'group undone');
+          demand((await invoke('get_content_snapshot',target)).model.value === 'before', 'original value not restored');
+          let deleted = false;
+          try { await invoke('get_content_snapshot',newTarget); } catch (reason) { deleted = reason.code === 'deleted'; }
+          demand(deleted && (await invoke('get_content_snapshot',later)).model.value === 'new', 'creation or unrelated rows handled incorrectly');
+        """)
+        assert result == 'ok', result
+    await check('T86 MCP journal seen watermark, keyboard focus and creation group undo', t86_mcp_seen_watermark)
+
+    async def mcp_editor_fixture(module):
+        await cdp.eval("localStorage.clear()")
+        # A detached/headless target can still have an activeElement while real
+        # focusout/blur events are suppressed. Exercise the normal focused page.
+        await cdp.send('Emulation.setFocusEmulationEnabled', enabled=True)
+        await cdp.send('Page.navigate', url=TEST_URL)
+        await wait_until(cdp, f"!!document.querySelector('.tab-btn[data-tab-id={module}]')", timeout=5)
+
+    async def t87_mcp_task_refresh_witness():
+        await mcp_editor_fixture('tasks')
+        task = await cdp.eval("window.__TAURI__.core.invoke('create_task',{title:'Witness before read'})", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=tasks]').click()")
+        selector = f"#panel-tasks .task-card[data-task-id='{task['id']}']"
+        await wait_until(cdp, f"!!document.querySelector(\"{selector} .task-title\")")
+        await cdp.eval(f"document.querySelector(\"{selector} .task-title\").click()")
+        await wait_until(cdp, "!!document.querySelector('.task-editor-title')")
+        await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke, id = %d;
+          const base = await invoke('get_content_snapshot',{kind:'task',id});
+          window.__mcpTaskBase = base.record.revision;
+          await invoke('update_task',{id,title:'Native newer task',expectedRevision:base.record.revision});
+          window.__mockSetTrustedWrites(true);
+          window.__mockContentGuardLog = [];
+          window.__TAURI__.core.invoke = async (command,args) => {
+            const result = await invoke(command,args);
+            if (command !== 'get_content_snapshot' || args.id !== id || window.__releaseMcpTaskRead) return result;
+            return new Promise(resolve => {window.__releaseMcpTaskRead = () => resolve(result);});
+          };
+          await window.__TAURI__.event.emit('agent:content-changed',{operation_id:crypto.randomUUID(),
+            targets:[{kind:'task',uuid:base.model.uuid}]});
+        })()""" % task['id'], await_promise=True)
+        await wait_until(cdp, "!!window.__releaseMcpTaskRead")
+        await cdp.eval("document.querySelector('.task-editor-title').focus(); window.__releaseMcpTaskRead()")
+        await asyncio.sleep(.2)
+        assert await cdp.eval("document.activeElement?.value === 'Witness before read'")
+        assert await cdp.eval(f"import('./tabs/tasks/task-editing.js').then(m => m.taskBaseline({task['id']}).revision === window.__mcpTaskBase)", await_promise=True)
+        await cdp.eval("document.activeElement.blur()")
+        await asyncio.sleep(.25)
+        result = await cdp.eval("""(async () => ({
+          value:(await window.__TAURI__.core.invoke('get_content_snapshot',{kind:'task',id:%d})).model.title,
+          writes:window.__mockContentGuardLog.filter(x=>x.command==='update_task').length,
+        }))()""" % task['id'], await_promise=True)
+        assert result == {'value':'Native newer task', 'writes':0}, result
+        try:
+            await wait_until(cdp, "document.querySelector('.task-editor-title')?.value === 'Native newer task'", timeout=3)
+        except Exception as error:
+            diagnostic = await cdp.eval("""import('./tabs/tasks/task-editing.js').then(m=>({
+              shown:document.querySelector('.task-editor-title')?.value, active:document.activeElement?.outerHTML.slice(0,200),
+              title:m.taskEntry(%d)?.working.model.title, demands:m.taskEntry(%d)?.pendingCount,
+              issues:[...document.querySelectorAll('.toast,.task-editor-conflict')].map(e=>e.textContent),
+            }))""" % (task['id'],task['id']), await_promise=True)
+            raise AssertionError(diagnostic) from error
+    await check('T87 MCP editor Tasks keeps the displayed witness through a delayed focus and unchanged blur', t87_mcp_task_refresh_witness)
+
+    async def t88_mcp_tasks_unrelated_clean():
+        await mcp_editor_fixture('tasks')
+        tasks = await cdp.eval("""Promise.all(['Independent dirty task','Independent clean task'].map(title =>
+          window.__TAURI__.core.invoke('create_task',{title})))""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=tasks]').click()")
+        dirty = f"#panel-tasks .task-card[data-task-id='{tasks[0]['id']}']"
+        clean = f"#panel-tasks .task-card[data-task-id='{tasks[1]['id']}']"
+        await wait_until(cdp, f"!!document.querySelector(\"{dirty} .task-title\")")
+        await cdp.eval(f"document.querySelector(\"{dirty} .task-title\").click()")
+        await wait_until(cdp, "!!document.querySelector('.task-editor-title')")
+        await cdp.eval("""(async () => {
+          const input = document.querySelector('.task-editor-title');
+          input.focus(); input.value = 'Unsaved unrelated title';
+          input.dispatchEvent(new Event('input',{bubbles:true})); input.setSelectionRange(4,4);
+          window.__dirtyTaskInput = input;
+          const invoke = window.__TAURI__.core.invoke, id = %d;
+          const base = await invoke('get_content_snapshot',{kind:'task',id});
+          await invoke('update_task',{id,title:'Refreshed independent task',expectedRevision:base.record.revision});
+          const fresh = await invoke('get_content_snapshot',{kind:'task',id});
+          await invoke('create_task_checkbox',{taskId:id,text:'Fresh checkbox while other task is dirty',expectedRevision:fresh.record.revision});
+          await window.__TAURI__.event.emit('agent:content-changed',{operation_id:crypto.randomUUID(),
+            targets:[{kind:'task',uuid:base.model.uuid}]});
+        })()""" % tasks[1]['id'], await_promise=True)
+        await wait_until(cdp, f"document.querySelector(\"{clean} .task-title\")?.textContent === 'Refreshed independent task'", timeout=3)
+        assert await cdp.eval(f"document.querySelector(\"{clean}\").textContent.includes('Fresh checkbox while other task is dirty')")
+        assert await cdp.eval("""document.activeElement === window.__dirtyTaskInput && window.__dirtyTaskInput.selectionStart === 4 &&
+          !document.querySelector('.task-card.expanded .task-editor-conflict')?.textContent.includes('changed elsewhere')""")
+        await cdp.eval("document.activeElement.blur()")
+        try:
+            await wait_until(cdp, f"document.querySelector(\"{dirty} .task-title\")?.textContent === 'Unsaved unrelated title'", timeout=3)
+        except Exception as error:
+            diagnostic = await cdp.eval("""import('./tabs/tasks/task-editing.js').then(m=>({
+              shown:document.querySelector('.task-editor-title')?.value, active:document.activeElement?.outerHTML.slice(0,200),
+              title:m.taskEntry(%d)?.working.model.title, count:m.taskEntry(%d)?.pendingCount,
+              issues:[...document.querySelectorAll('.toast,.task-editor-conflict')].map(e=>e.textContent),
+            }))""" % (tasks[0]['id'],tasks[0]['id']), await_promise=True)
+            raise AssertionError(diagnostic) from error
+    await check('T88 MCP editor Tasks refreshes an independent clean task without replacing a dirty control', t88_mcp_tasks_unrelated_clean)
+
+    async def mcp_tasks_refresh_probe(with_checklist=False):
+        await mcp_editor_fixture('tasks')
+        tasks = await cdp.eval("""Promise.all(['Original editor title','Original independent title'].map(title =>
+          window.__TAURI__.core.invoke('create_task',{title})))""", await_promise=True)
+        if with_checklist:
+            await cdp.eval("window.__TAURI__.core.invoke('create_task_checkbox',{taskId:%d,text:'Independent editable check'})" % tasks[1]['id'])
+        editor, other = (f"#panel-tasks .task-card[data-task-id='{task['id']}']" for task in tasks)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=tasks]').click()")
+        await wait_until(cdp, f"!!document.querySelector({json.dumps(editor + ' .task-title')})")
+        await cdp.eval(f"document.querySelector({json.dumps(editor + ' .task-title')}).click()")
+        await wait_until(cdp, "!!document.querySelector('.task-editor-title')")
+        await cdp.eval("""(() => {
+          const [editor, other] = %s;
+          const {core, event} = window.__TAURI__;
+          const invoke = core.invoke;
+          const holds = new Map(), snapshotFailures = new Map(), release = {};
+          const counts = {lists:0,aggregates:0};
+          let saveRejected;
+          const lists = new Set(['list_tasks','list_pinned_tasks','list_task_categories','list_task_statuses']);
+          core.invoke = async (command,args) => {
+            if (lists.has(command)) counts.lists++;
+            const taskRead = command === 'get_content_snapshot' && args.kind === 'task';
+            if (taskRead) counts.aggregates++;
+            const failures = taskRead && snapshotFailures.get(args.id);
+            if (failures) snapshotFailures.set(args.id, failures - 1);
+            const hold = holds.has(command) && holds.get(command) === args?.id;
+            if (hold) holds.delete(command);
+            let result;
+            try { if (!failures) result = await invoke(command,args); }
+            catch (error) {
+              if (command === 'update_task' && args.id === editor.id) saveRejected = error.code;
+              throw error;
+            }
+            if (hold) await new Promise(resolve => { release[command] = () => {
+              delete release[command]; resolve();
+            }; });
+            if (failures) throw new Error('Simulated task snapshot read failure');
+            return result;
+          };
+          const snapshot = ({id}) => invoke('get_content_snapshot',{kind:'task',id});
+          const change = async (task, title) => {
+            const base = await snapshot(task);
+            await invoke('update_task',{id:task.id,title,expectedRevision:base.record.revision});
+          };
+          const refresh = async (...tasks) => {
+            const targets = tasks.map(({uuid}) => ({kind:'task',uuid}));
+            const delivered = new Promise(resolve => window.addEventListener('agent:content-changed', resolve, {once:true}));
+            await event.emit('agent:content-changed',{operation_id:crypto.randomUUID(),targets});
+            await delivered;
+          };
+          // Drain the refresh scheduler's zero-delay timer, including a pass it queues
+          // from a focus event, before checking that no read was started.
+          const turn = () => new Promise(resolve => setTimeout(() => setTimeout(resolve,0),0));
+          const churn = async () => {
+            const button = document.querySelector('.tab-btn[data-tab-id=tasks]');
+            for (let i=0; i<3; i++) { button.focus(); button.blur(); await turn(); }
+          };
+          window.taskRefreshProbe = {editor,other,counts,snapshot,change,refresh,turn,churn,release,
+            hold:(command,task) => holds.set(command,task.id),
+            failSnapshots:(task,count) => snapshotFailures.set(task.id,count),
+            get saveRejected() { return saveRejected; },
+            input:document.querySelector('.task-editor-title')};
+        })()""" % json.dumps(tasks))
+        return editor, other
+
+    async def task_refresh_counts():
+        return await cdp.eval("taskRefreshProbe.turn().then(() => taskRefreshProbe.counts)")
+
+    async def t91_mcp_task_focus_does_not_repeat_reads():
+        _, other = await mcp_tasks_refresh_probe()
+        await cdp.eval("""(async (p) => {
+          await p.change(p.editor,'Agent title after blur');
+          await p.change(p.other,'Independent first refresh');
+          p.hold('get_content_snapshot',p.editor);
+          await p.refresh(p.editor,p.other);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, "!!taskRefreshProbe.release.get_content_snapshot")
+        counts = {'before churn': await task_refresh_counts()}
+        await cdp.eval("taskRefreshProbe.churn()")
+        counts['during delay'] = await task_refresh_counts()
+        await cdp.eval("""((p) => {
+          p.input.focus(); p.input.setSelectionRange(2,7); p.release.get_content_snapshot();
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, f"document.querySelector({json.dumps(other + ' .task-title')})?.textContent === 'Independent first refresh'")
+        counts['after delay'] = await task_refresh_counts()
+        assert await cdp.eval("""((input) => document.activeElement === input && input.value === 'Original editor title' &&
+          input.selectionStart === 2 && input.selectionEnd === 7)(taskRefreshProbe.input)""")
+        await cdp.eval("document.querySelector('.task-editor-input').focus()")
+        counts['between fields'] = await task_refresh_counts()
+        assert await cdp.eval("document.activeElement?.matches('.task-editor-input')")
+        await cdp.eval("document.activeElement.blur()")
+        await wait_until(cdp, "document.querySelector('.task-editor-title')?.value === 'Agent title after blur'")
+        counts['after editor blur'] = await task_refresh_counts()
+        await cdp.eval("taskRefreshProbe.churn()")
+        counts['after catch-up'] = await task_refresh_counts()
+        print(f'    Tasks clean focus calls: {counts}')
+        first = {'lists':5, 'aggregates':5}
+        second = {'lists':10, 'aggregates':10}
+        assert counts == {'before churn':first, 'during delay':first, 'after delay':first, 'between fields':first,
+                          'after editor blur':second, 'after catch-up':second}, counts
+    async def t92_mcp_dirty_task_ignores_unrelated_focus():
+        editor, other = await mcp_tasks_refresh_probe()
+        await cdp.eval("""(async (p) => {
+          window.originalTaskRevision = (await p.snapshot(p.editor)).record.revision;
+          p.input.focus(); p.input.value = 'Unsaved local draft'; p.input.setSelectionRange(4,8);
+          p.input.dispatchEvent(new Event('input',{bubbles:true}));
+          await p.change(p.editor,'Agent change behind draft');
+          await p.change(p.other,'Independent initial change');
+          p.hold('get_content_snapshot',p.editor);
+          await p.refresh(p.editor,p.other);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, "!!taskRefreshProbe.release.get_content_snapshot")
+        await cdp.eval("""(async (p) => {
+          await p.change(p.other,'Independent second change');
+          await p.refresh(p.other);
+        })(taskRefreshProbe)""")
+        counts = {'delayed across two MCP events': await task_refresh_counts()}
+        await cdp.eval("taskRefreshProbe.release.get_content_snapshot()")
+        await wait_until(cdp, f"document.querySelector({json.dumps(other + ' .task-title')})?.textContent === 'Independent second change'")
+        await wait_until(cdp, f"document.querySelector({json.dumps(editor + ' .task-editor-conflict')})?.textContent.includes('changed elsewhere')")
+        counts['after both updates'] = await task_refresh_counts()
+        assert await cdp.eval("document.activeElement === taskRefreshProbe.input")
+        await cdp.eval("taskRefreshProbe.churn().then(() => taskRefreshProbe.input.focus())")
+        await wait_until(cdp, "taskRefreshProbe.saveRejected === 'conflict'")
+        counts['after unrelated blur with retained draft'] = await task_refresh_counts()
+        assert await cdp.eval("""(async (p) => {
+          const edits = await import('./tabs/tasks/task-editing.js');
+          return document.querySelector('.task-editor-title') === p.input && document.activeElement === p.input &&
+            p.input.value === 'Unsaved local draft' && p.input.selectionStart === 4 && p.input.selectionEnd === 8 &&
+            edits.taskBaseline(p.editor.id).revision === window.originalTaskRevision &&
+            (await p.snapshot(p.editor)).model.title === 'Agent change behind draft';
+        })(taskRefreshProbe)""")
+        print(f'    Tasks dirty editor calls: {counts}')
+        first = {'lists':5, 'aggregates':5}
+        second = {'lists':10, 'aggregates':10}
+        assert counts == {'delayed across two MCP events':first, 'after both updates':second,
+                          'after unrelated blur with retained draft':second}, counts
+    async def t93_mcp_task_save_settles_during_refresh():
+        await mcp_tasks_refresh_probe()
+        await cdp.eval("""((p) => {
+          p.hold('update_task',p.editor); p.input.focus(); p.input.value = 'Locally saved title';
+          p.input.dispatchEvent(new Event('input',{bubbles:true})); p.input.blur();
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, "!!taskRefreshProbe.release.update_task")
+        await cdp.eval("""(async (p) => {
+          // Native local save already committed, but its renderer response is pending.
+          await p.change(p.editor,'Agent title after local save');
+          p.hold('get_content_snapshot',p.editor);
+          await p.refresh(p.editor);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, "!!taskRefreshProbe.release.get_content_snapshot")
+        await cdp.eval("""new Promise(resolve => {
+          window.addEventListener('tasks:editing-settled',resolve,{once:true});
+          taskRefreshProbe.release.update_task();
+        })""")
+        counts = {'local edit settled while reading': await task_refresh_counts()}
+        await cdp.eval("taskRefreshProbe.release.get_content_snapshot()")
+        await wait_until(cdp, "document.querySelector('.task-editor-title')?.value === 'Agent title after local save'")
+        counts['catch-up complete'] = await task_refresh_counts()
+        print(f'    Tasks save/refresh race calls: {counts}')
+        assert counts == {'local edit settled while reading':{'lists':5, 'aggregates':5},
+                          'catch-up complete':{'lists':10, 'aggregates':10}}, counts
+
+    async def prepare_mcp_deferred_task_refresh():
+        _, other = await mcp_tasks_refresh_probe(with_checklist=True)
+        await cdp.eval("""(async (p) => {
+          p.input.focus(); p.input.setSelectionRange(3,8);
+          await p.change(p.editor,'Agent title deferred across failure');
+          await p.change(p.other,'Independent first change');
+          await p.refresh(p.editor,p.other);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, f"document.querySelector({json.dumps(other + ' .task-title')})?.textContent === 'Independent first change'")
+        return other
+
+    async def t94_mcp_deferred_task_survives_failed_read():
+        other = await prepare_mcp_deferred_task_refresh()
+        await cdp.eval("""(async (p) => {
+          p.failSnapshots(p.editor,1);
+          await p.change(p.other,'Independent second change');
+          await p.refresh(p.other);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, f"document.querySelector({json.dumps(other + ' .task-title')})?.textContent === 'Independent second change'")
+        counts = {'before leaving editor': await task_refresh_counts()}
+        assert await cdp.eval("""((input) => document.activeElement === input && input.value === 'Original editor title' &&
+          input.selectionStart === 3 && input.selectionEnd === 8)(taskRefreshProbe.input)""")
+        checkbox = json.dumps(other + ' .tcb-text[contenteditable=true]')
+        await cdp.eval(f"document.querySelector({checkbox}).focus()")
+        counts['after focusing other card'] = await task_refresh_counts()
+        shown = await cdp.eval("document.querySelector('.task-editor-title')?.value")
+        print(f'    Tasks deferred failed read calls: {counts}; displayed title={shown!r}')
+        assert counts == {'before leaving editor':{'lists':10, 'aggregates':10},
+                          'after focusing other card':{'lists':15, 'aggregates':15}}, counts
+        assert shown == 'Agent title deferred across failure', shown
+        assert await cdp.eval(f"document.activeElement === document.querySelector({checkbox})")
+
+    async def t95_mcp_deferred_task_does_not_loop_on_failure():
+        other = await prepare_mcp_deferred_task_refresh()
+        await cdp.eval("""(async (p) => {
+          p.failSnapshots(p.editor,2);
+          p.hold('get_content_snapshot',p.editor);
+          await p.refresh(p.other);
+        })(taskRefreshProbe)""")
+        await wait_until(cdp, "!!taskRefreshProbe.release.get_content_snapshot")
+        checkbox = json.dumps(other + ' .tcb-text[contenteditable=true]')
+        await cdp.eval(f"document.querySelector({checkbox}).focus()")
+        counts = {'focus moved during failed read': await task_refresh_counts()}
+        await cdp.eval("taskRefreshProbe.release.get_content_snapshot()")
+        counts['after failed catch-up'] = await task_refresh_counts()
+        shown = await cdp.eval("document.querySelector('.task-editor-title')?.value")
+        print(f'    Tasks repeated failure calls: {counts}; displayed title={shown!r}')
+        assert counts == {'focus moved during failed read':{'lists':10, 'aggregates':10},
+                          'after failed catch-up':{'lists':15, 'aggregates':15}}, counts
+        assert shown == 'Original editor title', shown
+        await cdp.eval("taskRefreshProbe.refresh(taskRefreshProbe.editor)")
+        await wait_until(cdp, "document.querySelector('.task-editor-title')?.value === 'Agent title deferred across failure'")
+        assert await task_refresh_counts() == {'lists':20, 'aggregates':20}
+        assert await cdp.eval(f"document.activeElement === document.querySelector({checkbox})")
+
+    async def t89_mcp_snippet_field_identity():
+        await mcp_editor_fixture('shortcuts')
+        snippet = await cdp.eval("""window.__TAURI__.core.invoke('create_shortcut',{
+          name:'Stable focused snippet', value:'old value', description:'Long initial description',
+          links:JSON.stringify([{title:'Alpha',url:'https://a.test'},{title:'Beta',url:'https://b.test'}])
+        })""", await_promise=True)
+        await cdp.eval("document.querySelector('.tab-btn[data-tab-id=shortcuts]').click()")
+        await wait_until(cdp, "[...document.querySelectorAll('.shortcut-list-name')].some(x => x.textContent === 'Stable focused snippet')")
+        await cdp.eval("[...document.querySelectorAll('.shortcut-list-name')].find(x => x.textContent === 'Stable focused snippet').click()")
+        await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+        await wait_until(cdp, "!!document.querySelector('.snippet-editor-desc-toggle')")
+        await cdp.eval("document.querySelector('.snippet-editor-desc-toggle').click()")
+        await wait_until(cdp, "document.activeElement?.placeholder?.startsWith('Description')")
+        await cdp.eval("""(async () => {
+          const invoke = window.__TAURI__.core.invoke, id = %d;
+          window.__setSnippet = async (value, reverse) => {
+            const base = await invoke('get_content_snapshot',{kind:'snippet',id});
+            const links = JSON.parse(base.model.links);
+            if (reverse) links.reverse();
+            await invoke('update_shortcut',{...base.model,value,links:JSON.stringify(links),expectedRevision:base.record.revision});
+            await window.__TAURI__.event.emit('agent:content-changed',{operation_id:crypto.randomUUID(),targets:[{kind:'snippet',uuid:base.model.uuid}]});
+          };
+          document.activeElement.setSelectionRange(4,7);
+          await window.__setSnippet('new value',false);
+        })()""" % snippet['id'], await_promise=True)
+        await wait_until(cdp, "document.querySelector('.modal textarea[placeholder^=Value]')?.value === 'new value'")
+        assert await cdp.eval("document.activeElement?.placeholder?.startsWith('Description') && document.activeElement.selectionStart === 4 && document.activeElement.selectionEnd === 7")
+        await cdp.eval("""(async () => {
+          const field = [...document.querySelectorAll('.modal input[placeholder=Title]')].find(input => input.value === 'Alpha');
+          field.focus(); field.setSelectionRange(2,4);
+          await window.__setSnippet('reordered values',true);
+        })()""", await_promise=True)
+        await wait_until(cdp, "document.querySelector('.modal textarea[placeholder^=Value]')?.value === 'reordered values'")
+        assert await cdp.eval("document.activeElement?.value === 'Alpha' && document.activeElement.selectionStart === 2 && document.activeElement.selectionEnd === 4")
+    await check('T89 MCP editor Snippet description and reordered link retain focus and selection', t89_mcp_snippet_field_identity)
+
+    async def t90_mcp_undo_creation_retires_editors():
+        for kind in ('note', 'snippet'):
+            for dirty in (False, True):
+                module = 'notes' if kind == 'note' else 'shortcuts'
+                await mcp_editor_fixture(module)
+                fixture = await cdp.eval("""(async () => {
+                  const invoke = window.__TAURI__.core.invoke, kind = %s;
+                  const folder = kind === 'note' ? await invoke('create_note_folder',{name:'Undo creation folder'}) : null;
+                  const settings = {enabled:true, modules:[folder ? 'notes' : 'snippets'], note_folder_uuids:folder ? [folder.uuid] : []};
+                  await invoke('agent_set_settings',{settings});
+                  const {status} = JSON.parse(await invoke('agent_get_settings'));
+                  const token = await invoke('agent_rotate_write_credential',{review:status.write_review,settings});
+                  const target = {kind,uuid:crypto.randomUUID()}, title = 'Undo creation item';
+                  const create = folder ? {folder_id:folder.id,title,content:'original MCP text'}
+                    : {name:title,value:'original MCP text',links:'[]',description:''};
+                  return window.__mockCommitMcpOperation({label:'Create a record',changes:[{target,create}]},token);
+                })()""" % json.dumps(kind), await_promise=True)
+                await cdp.eval(f"document.querySelector('.tab-btn[data-tab-id={module}]').click()")
+                if kind == 'note':
+                    await wait_until(cdp, "[...document.querySelectorAll('.folder-name')].some(x => x.textContent.trim() === 'Undo creation folder')")
+                    await cdp.eval("[...document.querySelectorAll('.folder-name')].find(x => x.textContent.trim() === 'Undo creation folder').click()")
+                    cards, field = '.note-card-title', '.note-title-input'
+                else:
+                    cards, field = '.shortcut-list-name', '.modal textarea[placeholder^=Value]'
+                await wait_until(cdp, f"[...document.querySelectorAll('{cards}')].some(x => x.textContent === 'Undo creation item')")
+                await cdp.eval(f"[...document.querySelectorAll('{cards}')].find(x => x.textContent === 'Undo creation item').click()")
+                if kind == 'snippet':
+                    await cdp.eval("[...document.querySelectorAll('#panel-shortcuts button')].find(x => x.textContent.trim() === 'Edit').click()")
+                await wait_until(cdp, f"!!document.querySelector('{field}')")
+                if dirty:
+                    await cdp.eval(f"""(() => {{
+                      const input = document.querySelector('{field}');
+                      input.value = 'Unsaved deletion draft'; input.focus(); input.setSelectionRange(4,4);
+                      input.dispatchEvent(new Event('input',{{bubbles:true}})); window.__deletionDraft = input;
+                    }})()""")
+                await cdp.eval("window.__TAURI__.core.invoke('agent_undo_operation',{operationId:%s})" % json.dumps(fixture['operation_id']), await_promise=True)
+                if dirty:
+                    conflict = '.note-editor-conflict' if kind == 'note' else '.snippet-editor-conflict'
+                    await wait_until(cdp, f"document.querySelector('{conflict}')?.textContent.includes('deleted')", timeout=3)
+                    assert await cdp.eval(f"document.querySelector('{field}') === window.__deletionDraft && window.__deletionDraft.value === 'Unsaved deletion draft' && window.__deletionDraft.selectionStart === 4")
+                else:
+                    await wait_until(cdp, f"!document.querySelector('{field}') && ![...document.querySelectorAll('{cards}')].some(x => x.textContent === 'Undo creation item')", timeout=3)
+    await check('T90 MCP editor undo-creation retires clean deleted editors and retains dirty drafts', t90_mcp_undo_creation_retires_editors)
+    await check('T91 MCP editor Tasks only catches up after the protected clean editor loses focus', t91_mcp_task_focus_does_not_repeat_reads)
+    await check('T92 MCP editor Tasks keeps a dirty draft while applying real updates, without rereading on unrelated blur', t92_mcp_dirty_task_ignores_unrelated_focus)
+    await check('T93 MCP editor Tasks catches up if a save settles during an in-flight read', t93_mcp_task_save_settles_during_refresh)
+    await check('T94 MCP editor Tasks retains a deferred card after an inconclusive aggregate read', t94_mcp_deferred_task_survives_failed_read)
+    await check('T95 MCP editor Tasks retries once if focus leaves during a failing refresh', t95_mcp_deferred_task_does_not_loop_on_failure)
+
+    async def mcp_final_editor(kind, *, opened=True):
+        module = 'notes' if kind == 'note' else 'shortcuts'
+        await mcp_editor_fixture(module)
+        model = await cdp.eval("""(async kind => {
+          // Ignore the shell's scheduled startup sync; these scenarios drive
+          // their own notifications at controlled points in the editor flow.
+          window.addEventListener('snippets:sync-complete', event => event.stopImmediatePropagation(), true);
+          const invoke = window.__TAURI__.core.invoke;
+          const title = 'Final QA refresh editor';
+          if (kind === 'snippet') return invoke('create_shortcut', {name:title,value:'Original text',description:'',links:'[]'});
+          const folder = await invoke('create_note_folder',{name:'Final QA folder',sortOrder:0});
+          return invoke('create_note',{folderId:folder.id,title,content:'Original text'});
+        })(%s)""" % json.dumps(kind), await_promise=True)
+        await cdp.eval(f"document.querySelector('.tab-btn[data-tab-id={module}]').click()")
+        if kind == 'note':
+            await wait_until(cdp, "[...document.querySelectorAll('.folder-name')].some(x => x.textContent.trim() === 'Final QA folder')")
+            await cdp.eval("[...document.querySelectorAll('.folder-name')].find(x => x.textContent.trim() === 'Final QA folder').click()")
+            cards = '.note-card-title'
+        else:
+            cards = '.shortcut-list-name'
+        await wait_until(cdp, f"[...document.querySelectorAll('{cards}')].some(x => x.textContent === 'Final QA refresh editor')")
+
+        async def open_editor(title):
+            await cdp.eval(f"[...document.querySelectorAll('{cards}')].find(x => x.textContent === {json.dumps(title)}).click()")
+            scope = '#panel-notes .note-toolbar' if kind == 'note' else '#panel-shortcuts'
+            button = f"[...document.querySelectorAll('{scope} button')].find(x => x.textContent.trim() === 'Edit')"
+            await wait_until(cdp, '!!' + button)
+            await cdp.eval(button + '.click()')
+            await wait_until(cdp, f'!!document.querySelector({json.dumps(field)})')
+
+        field = '.note-content-input' if kind == 'note' else '.modal textarea[placeholder^=Value]'
+        if opened:
+            await open_editor('Final QA refresh editor')
+        await cdp.eval("""((kind, model, field) => {
+          const invoke = window.__TAURI__.core.invoke;
+          const target = {kind, uuid:model.uuid};
+          window.finalRefreshProbe = {
+            target, field: () => document.querySelector(field),
+            async change(text, title) {
+              const {record, model:base} = await invoke('get_content_snapshot',{kind,id:model.id});
+              const expectedRevision = record.revision;
+              if (kind === 'note') return invoke('update_note',{id:model.id,title:title ?? base.title,content:text,expectedRevision});
+              return invoke('update_shortcut',{...base,name:title ?? base.name,value:text,expectedRevision});
+            },
+            event() { window.dispatchEvent(new CustomEvent('agent:content-changed',{detail:{targets:[target]}})); },
+            hold() {
+              this.reads = [];
+              window.__TAURI__.core.invoke = async (command, args) => {
+                const snapshot = await invoke(command, args);
+                if (command === 'get_content_snapshot' && args.kind === kind && args.uuid === model.uuid) {
+                  await new Promise(resolve => this.reads.push(resolve));
+                }
+                return snapshot;
+              };
+            },
+            draft() {
+              const input = this.field();
+              input.value = 'Unsaved final QA draft';
+              input.dispatchEvent(new Event('input',{bubbles:true}));
+              input.focus(); input.setSelectionRange(3,8);
+              this.originalDraft = input;
+            },
+            draftIntact() {
+              const input = this.field();
+              return input === this.originalDraft && document.activeElement === input &&
+                input.value === 'Unsaved final QA draft' && input.selectionStart === 3 && input.selectionEnd === 8;
+            },
+            stop() { window.__TAURI__.core.invoke = invoke; this.reads?.forEach(release => release()); },
+          };
+        })(%s, %s, %s)""" % (json.dumps(kind), json.dumps(model), json.dumps(field)))
+        return open_editor
+
+    async def t96_mcp_notes_resolution_refresh():
+        open_editor = await mcp_final_editor('note', opened=False)
+        await cdp.eval("""(async p => {
+          await p.change('Changed in resolution', 'Resolved title');
+          window.dispatchEvent(new Event('resolution:notes'));
+        })(finalRefreshProbe)""", await_promise=True)
+        await wait_until(cdp, "[...document.querySelectorAll('.note-card-title')].some(x => x.textContent === 'Resolved title')")
+        await open_editor('Resolved title')
+        await cdp.eval("""(async p => {
+          await p.change('Another resolved version');
+          window.dispatchEvent(new Event('resolution:notes'));
+        })(finalRefreshProbe)""", await_promise=True)
+        await wait_until(cdp, "finalRefreshProbe.field()?.value === 'Another resolved version'")
+        await cdp.eval("""(async p => {
+          p.draft();
+          await p.change('Remote after draft');
+          window.dispatchEvent(new Event('resolution:notes'));
+        })(finalRefreshProbe)""", await_promise=True)
+        await wait_until(cdp, "document.querySelector('.note-editor-conflict')?.textContent.includes('changed elsewhere')")
+        assert await cdp.eval('finalRefreshProbe.draftIntact()')
+    await check('T96 MCP final QA Notes resolution refreshes clean views and keeps drafts', t96_mcp_notes_resolution_refresh)
+
+    async def mcp_overlapping_editor_refresh(kind):
+        open_editor = await mcp_final_editor(kind)
+        try:
+            await cdp.eval("""(async p => {
+              p.field().focus(); p.field().setSelectionRange(2,5);
+              p.hold();
+              await p.change('First committed value'); p.event();
+            })(finalRefreshProbe)""", await_promise=True)
+            await wait_until(cdp, 'finalRefreshProbe.reads.length === 1')
+            await cdp.eval("""(async p => {
+              await p.change('Second committed value'); p.event(); p.reads[0]();
+            })(finalRefreshProbe)""", await_promise=True)
+            await wait_until(cdp, 'finalRefreshProbe.reads.length === 2')
+            await wait_until(cdp, "finalRefreshProbe.field()?.value === 'First committed value'")
+            await cdp.eval('finalRefreshProbe.reads[1]()')
+            await wait_until(cdp, "finalRefreshProbe.field()?.value === 'Second committed value'")
+            assert await cdp.eval("""((input) => document.activeElement === input &&
+              input.selectionStart === 2 && input.selectionEnd === 5)(finalRefreshProbe.field())""")
+            await cdp.eval("""(async p => { await p.change('Read before navigation'); p.event(); })(finalRefreshProbe)""", await_promise=True)
+            await wait_until(cdp, 'finalRefreshProbe.reads.length === 3')
+            if kind == 'note':
+                await cdp.eval("[...document.querySelectorAll('#notes-right button')].find(x => x.textContent === '← Back').click()")
+            else:
+                await cdp.eval("[...document.querySelectorAll('.modal-actions button')].find(x => x.textContent === 'Cancel').click()")
+            await wait_until(cdp, '!finalRefreshProbe.field()')
+            await cdp.eval("finalRefreshProbe.change('New editor session')", await_promise=True)
+            await open_editor('Final QA refresh editor')
+            await cdp.eval("""(async p => {
+              p.reads[2]();
+              await new Promise(resolve => setTimeout(resolve, 0));
+            })(finalRefreshProbe)""", await_promise=True)
+            assert await cdp.eval("finalRefreshProbe.field()?.value === 'New editor session'")
+            await cdp.eval("""(async p => { await p.change('Commit while drafting'); p.event(); })(finalRefreshProbe)""", await_promise=True)
+            await wait_until(cdp, 'finalRefreshProbe.reads.length === 4')
+            await cdp.eval('finalRefreshProbe.draft(); finalRefreshProbe.reads[3]()')
+            conflict = '.note-editor-conflict' if kind == 'note' else '.snippet-editor-conflict'
+            await wait_until(cdp, f"document.querySelector('{conflict}')?.textContent.includes('changed elsewhere')")
+            assert await cdp.eval('finalRefreshProbe.draftIntact()')
+        finally:
+            await cdp.eval('finalRefreshProbe.stop()')
+
+    await check('T97 MCP final QA Notes refresh drains overlapping commits', lambda: mcp_overlapping_editor_refresh('note'))
+    await check('T98 MCP final QA Snippet refresh drains overlapping commits', lambda: mcp_overlapping_editor_refresh('snippet'))
+
+    async def t99_mcp_pending_pull_refresh():
+        await mcp_final_editor('note')
+        await cdp.eval("""(async p => {
+          const emit = window.__TAURI__.event.emit;
+          p.operation = crypto.randomUUID();
+          window.__finalSyncPasses = 0;
+          window.addEventListener('agent:content-changed', event => { if (event.detail.agentSync) window.__finalSyncPasses++; });
+          await p.change('Unrelated pulled value');
+          await emit('agent:sync-state', {operation_id:p.operation,status:'pending'});
+        })(finalRefreshProbe)""", await_promise=True)
+        await asyncio.sleep(.15)
+        assert await cdp.eval("__finalSyncPasses === 0 && finalRefreshProbe.field()?.value === 'Original text'")
+        await cdp.eval("window.__TAURI__.event.emit('agent:sync-pull-applied', null)", await_promise=True)
+        await wait_until(cdp, '__finalSyncPasses === 1')
+        await wait_until(cdp, "finalRefreshProbe.field()?.value === 'Unrelated pulled value'")
+        await cdp.eval("""(async p => {
+          p.draft(); await p.change('Further pulled value');
+          await window.__TAURI__.event.emit('agent:sync-pull-applied', null);
+        })(finalRefreshProbe)""", await_promise=True)
+        await wait_until(cdp, "document.querySelector('.note-editor-conflict')?.textContent.includes('changed elsewhere')")
+        await cdp.eval("window.__TAURI__.event.emit('agent:sync-state', {operation_id:finalRefreshProbe.operation,status:'completed'})", await_promise=True)
+        await wait_until(cdp, '__finalSyncPasses === 3')
+        assert await cdp.eval('finalRefreshProbe.draftIntact()')
+    await check('T99 MCP final QA Pending pull refreshes dirty and clean views without masking completion', t99_mcp_pending_pull_refresh)
+
+    async def t100_mcp_journal_timestamp_is_utc():
+        await cdp.send('Emulation.setTimezoneOverride', timezoneId='America/Los_Angeles')
+        try:
+            dates = await cdp.eval("""(async () => {
+              const {createHistory} = await import('./mcp-settings/history.js');
+              const root = document.createElement('main');
+              document.body.append(root);
+              const node = (tag, text, cls) => Object.assign(document.createElement(tag), {textContent:text || '', className:cls || ''});
+              const testId = (element, id) => { element.dataset.testid = 'mcp-' + id; return element; };
+              const button = (label, id) => testId(node('button',label),id);
+              const entry = {operation_id:'fixture',sequence:1,label:'UTC fixture',source:'agent',
+                sync_status:'pending',unit_count:1,created_at:'2026-01-01 02:03:04.123456'};
+              const invoke = async command => {
+                if (command !== 'agent_list_operations') throw Error('Unexpected journal request');
+                return JSON.stringify({entries:[entry],unread_count:1,storage_bytes:100,next_before:null});
+              };
+              const history = createHistory(root,{invoke,node,testId,button,language:()=>'en'});
+              try {
+                history.open();
+                const timestamp = '[data-testid=mcp-history-entry] .mcp-journal-meta';
+                for (let i=0; i<80 && !root.querySelector(timestamp); i++) {
+                  await new Promise(resolve=>setTimeout(resolve,20));
+                }
+                const actual = root.querySelector(timestamp)?.textContent.split(' · ')[0];
+                const expected = new Date(Date.UTC(2026,0,1,2,3,4,123)).toLocaleString('en',{dateStyle:'medium',timeStyle:'medium'});
+                return {actual,expected,offset:new Date(2026,0,1).getTimezoneOffset()};
+              } finally { history.dispose(); root.remove(); }
+            })()""", await_promise=True)
+            assert dates['offset'] == 480, dates
+            assert dates['actual'] == dates['expected'], dates
+        finally:
+            await cdp.send('Emulation.setTimezoneOverride', timezoneId='')
+    await check('T100 MCP final QA Journal timestamps show UTC instants in a non-UTC timezone', t100_mcp_journal_timestamp_is_utc)
 
     # Summary
     print()

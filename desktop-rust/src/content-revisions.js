@@ -1,5 +1,22 @@
 import { call } from './tauri-api.js';
 
+// Single flight per editor session. Coalesce only events that arrived during
+// an in-flight read; always read again after adopting (or failing) that read.
+export async function queueContentRefresh(queue, refresh) {
+  queue.next = refresh;
+  if (queue.running) return;
+  queue.running = true;
+  try {
+    while (queue.next) {
+      const next = queue.next;
+      queue.next = null;
+      await next();
+    }
+  } finally {
+    queue.running = false;
+  }
+}
+
 // A baseline always comes from one native snapshot read or a committed snapshot.
 // List models are intentionally never accepted as a source of a revision.
 export async function readContentSnapshot(kind, model) {

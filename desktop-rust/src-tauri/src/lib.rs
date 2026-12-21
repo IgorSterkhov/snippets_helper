@@ -158,7 +158,14 @@ pub fn run() {
             commands::agent::agent_get_settings,
             commands::agent::agent_set_settings,
             commands::agent::agent_rotate_credential,
+            commands::agent::agent_rotate_write_credential,
             commands::agent::agent_revoke_credential,
+            commands::agent::agent_list_operations,
+            commands::agent::agent_get_operation,
+            commands::agent::agent_mark_seen,
+            commands::agent::agent_unread_count,
+            commands::agent::agent_undo_operation,
+            commands::agent::agent_undo_record,
             commands::settings::get_setting,
             commands::settings::set_setting,
             commands::settings::set_always_on_top,
@@ -432,6 +439,7 @@ pub fn run() {
             commands::gemma::gemma_unload_now,
         ])))
         .setup(|app| {
+            agent::dispatch::install(app.handle());
             let mcp_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let runtime = mcp_app.state::<agent::runtime::Runtime>();

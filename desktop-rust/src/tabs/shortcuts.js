@@ -16,6 +16,7 @@ import {
   errorMessage,
   expectedRevision,
   expectedRevisions,
+  queueContentRefresh,
   readContentSnapshot,
 } from '../content-revisions.js';
 
@@ -243,8 +244,10 @@ async function loadShortcuts() {
     applyShortcutSort(previousSelectedKey);
     renderList();
     renderDetail();
+    return true;
   } catch (err) {
     showToast('Failed to load shortcuts: ' + err, 'error');
+    return false;
   }
 }
 
@@ -281,31 +284,53 @@ function installAiSnippetListener() {
 function installSnippetContentListener() {
   if (snippetContentListenerInstalled) return;
   snippetContentListenerInstalled = true;
-  const refresh = async () => {
+  const refresh = async (event) => {
     const editor = activeSnippetEditor;
-    if (editor?.isDirty?.()) {
-      editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
+    const targets = event.detail?.targets;
+    const broad = event.detail?.agentSync === true;
+    const native = broad || Array.isArray(targets);
+    if (!broad && Array.isArray(targets) && !targets.some(target => target.kind === 'snippet')) return;
+    if (native && editor && (!editor.identity.uuid ||
+        (!broad && !targets.some(target => target.kind === 'snippet' && target.uuid === editor.identity.uuid)))) {
+      await loadShortcuts();
       return;
     }
     if (editor) {
-      let snapshot;
-      try {
-        snapshot = await readContentSnapshot('snippet', editor.identity);
-      } catch (err) {
-        if (activeSnippetEditor === editor) {
-          editor.showConflict('Failed to refresh this snippet: ' + errorMessage(err));
-        }
-        return;
-      }
-      if (activeSnippetEditor !== editor) return;
-      if (editor.isDirty()) {
-        editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
-        return;
-      }
-      await editor.refreshFromSnapshot(snapshot);
-      return;
+      return queueContentRefresh(editor.refreshQueue, () => refreshEditor(editor.refreshQueue, native, () => refresh(event)));
     }
     await loadShortcuts();
+  };
+  const refreshEditor = async (queue, native, retry) => {
+    const editor = activeSnippetEditor;
+    if (editor?.refreshQueue !== queue) return;
+    if (editor.isDirty() && !native) {
+      editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
+      return;
+    }
+    let snapshot;
+    try {
+      snapshot = await readContentSnapshot('snippet', native ? { uuid: editor.identity.uuid } : editor.identity);
+    } catch (err) {
+      if (activeSnippetEditor !== editor) return;
+      if (['deleted', 'not_found'].includes(err?.code) && await loadShortcuts() &&
+          activeSnippetEditor === editor && !allShortcuts.some(snippet => snippet.uuid === editor.identity.uuid)) {
+        if (editor.isDirty()) editor.showConflict('This snippet was deleted. Your unsaved draft is still open; copy its contents before closing.');
+        else editor.closeClean();
+        return;
+      }
+      if (activeSnippetEditor === editor) editor.showConflict('Failed to refresh this snippet: ' + errorMessage(err));
+      return;
+    }
+    if (activeSnippetEditor !== editor) return;
+    if (native && editor.matchesSnapshot(snapshot)) {
+      await loadShortcuts();
+      return;
+    }
+    if (editor.isDirty()) {
+      editor.showConflict('This snippet changed elsewhere. Your draft is still open; save will check the original revision.');
+      return;
+    }
+    await editor.refreshFromSnapshot(snapshot, retry);
   };
   window.addEventListener('snippets:sync-complete', refresh);
   window.addEventListener('agent:content-changed', refresh);
@@ -3067,7 +3092,7 @@ function openEditor(shortcut, options = {}) {
   form.appendChild(valueInput);
   attachToolbar(valueInput, { enableImageUpload: true });
 
-  let descExpanded = false;
+  let descExpanded = options.descExpanded ?? false;
 
   const descSection = document.createElement('div');
   descSection.className = 'snippet-editor-desc-section';
@@ -3171,26 +3196,65 @@ function openEditor(shortcut, options = {}) {
   conflict.style.cssText = 'display:none;padding:7px 9px;border:1px solid var(--warning,#b8860b);border-radius:5px;color:var(--warning,#b8860b);font-size:12px';
   form.appendChild(conflict);
 
+  let deferredFocus = null;
+  let replacingForRefresh = false;
   const editorController = {
+    refreshQueue: options.refreshQueue || {},
     identity: {
       id: recordModel?.id ?? null,
       uuid: recordModel?.uuid ?? null,
     },
     isDirty: () => !snippetSnapshotsEqual(getCurrentSnapshot(), committedEditorSnapshot),
+    matchesSnapshot: snapshot => snapshot.record.revision === editorBaseline?.revision &&
+      snapshot.profile_id === editorBaseline.profileId,
     showConflict: (message) => {
       conflict.textContent = message;
       conflict.style.display = '';
     },
-    refreshFromSnapshot: async (snapshot) => {
+    closeClean: (forRefresh = false) => {
+      if (activeSnippetEditor !== editorController || editorController.isDirty()) return false;
       const overlay = form.closest('.modal-overlay');
       const cancel = [...(overlay?.querySelectorAll('.modal-actions button') || [])]
         .find(button => button.textContent.trim() === 'Cancel');
-      if (!cancel) return;
+      if (!cancel || cancel.disabled) return false;
+      replacingForRefresh = forRefresh;
       cancel.click();
+      return true;
+    },
+    refreshFromSnapshot: async (snapshot, retry) => {
+      const active = document.activeElement;
+      let focusKey = active === nameInput ? 'name' : active === valueInput ? 'value' : active === descInput ? 'description' : null;
+      if (linksContainer.contains(active) && active.dataset.linkPart) {
+        const old = currentLinks[Number(active.dataset.linkIndex)];
+        const equal = link => link.title === old?.title && link.url === old?.url;
+        const next = snippetSnapshotFromShortcut(snapshot.model).links;
+        if (currentLinks.filter(equal).length === 1 && next.filter(equal).length === 1) {
+          focusKey = `link:${next.findIndex(equal)}:${active.dataset.linkPart}`;
+        } else {
+          // Embedded links have no stable IDs. Do not assign focus to a
+          // different row by index when its identity cannot be verified.
+          if (deferredFocus !== active) {
+            deferredFocus = active;
+            active.addEventListener('blur', () => {
+              deferredFocus = null;
+              if (activeSnippetEditor === editorController) retry();
+            }, { once: true });
+          }
+          return;
+        }
+      }
+      const selection = focusKey ? {
+        focusKey,
+        start:active.selectionStart, end:active.selectionEnd, direction:active.selectionDirection,
+      } : null;
+      if (!editorController.closeClean(true)) return;
       await new Promise(resolve => setTimeout(resolve, 0));
-      if (activeSnippetEditor !== null) return;
+      if (activeSnippetEditor !== editorController) return;
       openEditor(snapshot.model, {
+        refreshQueue: editorController.refreshQueue,
         baseline: baselineFromSnapshot(snapshot),
+        descExpanded,
+        selection,
       });
     },
   };
@@ -3205,6 +3269,8 @@ function openEditor(shortcut, options = {}) {
       const titleIn = document.createElement('input');
       titleIn.type = 'text';
       titleIn.placeholder = 'Title';
+      titleIn.dataset.linkIndex = String(idx);
+      titleIn.dataset.linkPart = 'title';
       titleIn.value = link.title || '';
       titleIn.style.cssText = 'flex:1;min-width:0';
       titleIn.addEventListener('input', () => {
@@ -3216,6 +3282,8 @@ function openEditor(shortcut, options = {}) {
       const urlIn = document.createElement('input');
       urlIn.type = 'text';
       urlIn.placeholder = 'URL';
+      urlIn.dataset.linkIndex = String(idx);
+      urlIn.dataset.linkPart = 'url';
       urlIn.value = link.url || '';
       urlIn.style.cssText = 'flex:2;min-width:0';
       urlIn.addEventListener('input', () => {
@@ -3405,7 +3473,7 @@ function openEditor(shortcut, options = {}) {
     },
     onCancel: async () => {
       if (snippetSnapshotsEqual(getCurrentSnapshot(), committedEditorSnapshot)) {
-        activeSnippetEditor = null;
+        if (!replacingForRefresh && activeSnippetEditor === editorController) activeSnippetEditor = null;
         return true;
       }
       const discard = await confirmDiscardSnippetChanges();
@@ -3416,7 +3484,16 @@ function openEditor(shortcut, options = {}) {
       return true;
     },
   }).catch(() => {});
-  if (!isEdit && !draftSnapshot) {
+  if (options.selection) {
+    const {focusKey, start, end, direction} = options.selection;
+    const [, idx, part] = focusKey.split(':');
+    const field = {name:nameInput, value:valueInput, description:descInput}[focusKey] ||
+      linksContainer.querySelector(`[data-link-index="${idx}"][data-link-part="${part}"]`);
+    if (field) {
+      field.focus({ preventScroll: true });
+      if (start != null) field.setSelectionRange(start, end, direction);
+    }
+  } else if (!isEdit && !draftSnapshot) {
     focusWhenVisible(nameInput);
   } else if (!isEdit && draftSnapshot) {
     setTimeout(() => {

@@ -164,14 +164,21 @@ async fn interim_repair_legacy_deleted_folder_preserves_data_and_allows_independ
     fake.pull = json!({"changes":{"shortcuts":[{"uuid":remote,"name":"Remote","value":"downloaded","description":"","links":"[]","obsidian_note":"","is_pinned":false,"pinned_sort_order":0,"updated_at":"2026-11-29 00:01:00"}],
         "notes":[{"uuid":note.uuid,"folder_uuid":folder.uuid,"content":"wrong","updated_at":"2099-01-01 00:00:00"}]},"server_time":"later"});
     let transport = Arc::new(fake);
-    assert!(run(
-        Arc::new(Coordinator::new()),
-        db.clone(),
-        transport.clone(),
-        Mode::PushPull
-    )
-    .await
-    .is_err());
+    let session = transaction(&db, |conn| Session::capture(conn, "test")).unwrap();
+    let codec = SyncClient::from_session(&session).unwrap();
+    let mut observed = false;
+    let outcome = Coordinator::new().execute_observing_pending_pull(
+        &db, session, Mode::PushPull, &codec, transport.as_ref(), || {
+            let conn = db.try_lock().expect("notify after releasing the DB lock");
+            let pulled: String = conn.query_row(
+                "SELECT value FROM shortcuts WHERE uuid=?1", [&remote], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(pulled, "downloaded");
+            observed = true;
+        },
+    ).await;
+    let reason = outcome.unwrap_err();
+    assert!(reason.starts_with("Sync pending: notes or subfolders"), "{reason}");
     let calls = transport.calls.lock().unwrap();
     let sent = &calls
         .iter()
@@ -202,6 +209,7 @@ async fn interim_repair_legacy_deleted_folder_preserves_data_and_allows_independ
             .as_deref(),
         Some("old-cursor")
     );
+    assert!(observed, "an unrelated pull committed while the hidden note remained pending");
 }
 
 #[tokio::test]
@@ -963,5 +971,52 @@ async fn protected_sync_unrelated_pull_commits_but_reports_inflight_local_edits_
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+async fn protected_sync_pending_pull_notifies_only_after_content_commits() {
+    for (incoming, stale) in [(true, false), (false, false), (true, true)] {
+        let db = database();
+        let mut transport = Controlled::new("/v1/sync/push", "");
+        if stale {
+            db.lock().unwrap().execute("INSERT INTO shortcuts(name,value,uuid,updated_at,sync_status,user_id)
+                VALUES('local','newer content','unrelated','2026-01-01 00:00:04','synced','account')", []).unwrap();
+        }
+        if incoming {
+            transport.pull["changes"]["shortcuts"] = json!([{
+                "uuid":"unrelated", "name":"remote", "value":"remote content", "description":"",
+                "links":"[]", "obsidian_note":"", "is_pinned":false, "pinned_sort_order":0,
+                "updated_at":"2026-01-01 00:00:03", "user_id":"account", "is_deleted":false
+            }]);
+        }
+        let transport = Arc::new(transport);
+        let worker_db = db.clone();
+        let worker_transport = transport.clone();
+        let pass = tokio::spawn(async move {
+            let session = transaction(&worker_db, |conn| Session::capture(conn, "test")).unwrap();
+            let codec = SyncClient::from_session(&session).unwrap();
+            let mut observed = false;
+            let outcome = Coordinator::new().execute_observing_pending_pull(
+                &worker_db, session, Mode::Report { full: false, required: None },
+                &codec, worker_transport.as_ref(), || {
+                    let conn = worker_db.try_lock().expect("notify after releasing the DB lock");
+                    let value: String = conn.query_row(
+                        "SELECT value FROM shortcuts WHERE uuid='unrelated'", [], |row| row.get(0),
+                    ).expect("the pulled row must already be visible");
+                    assert_eq!(value, "remote content");
+                    observed = true;
+                },
+            ).await;
+            (outcome, observed)
+        });
+        transport.entered.notified().await;
+        db.lock().unwrap().execute(
+            "UPDATE shortcuts SET value='B',updated_at='2026-01-01 00:00:02' WHERE uuid='snippet'", [],
+        ).unwrap();
+        transport.release.notify_one();
+        let (outcome, observed) = pass.await.unwrap();
+        assert!(outcome.unwrap_err().starts_with("Sync pending:"));
+        assert_eq!(observed, incoming && !stale, "only committed data changes should invalidate the views");
     }
 }

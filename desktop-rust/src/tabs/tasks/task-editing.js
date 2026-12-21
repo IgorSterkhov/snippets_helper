@@ -261,21 +261,45 @@ export async function loadTaskAggregate(model, { force = false } = {}) {
   const existing = states.get(id);
   if (existing && (existing.dirtyKeys.size || existing.pendingCount)) return existing;
   if (existing && !force) return existing;
-  const snapshot = requireSnapshot('task', await call('get_content_snapshot', { kind: 'task', id }));
+  const staged = await stageTaskAggregate(model);
+  return applyStagedTaskAggregate(staged) || states.get(id);
+}
 
-  // The read above may overlap typing or a queued save. Never replace an
-  // aggregate entry after the await: event handlers and pending mutations keep
-  // that entry as their identity. A refresh that became unsafe while awaiting
-  // simply yields the current working state.
+// Reading is not adoption: the event refresh must be able to replace the
+// corresponding live controls synchronously with a baseline change.
+export async function stageTaskAggregate(model) {
+  const id = Number(model?.id);
+  const entry = states.get(id);
+  const generation = entry?.generation;
+  const snapshot = requireSnapshot('task', await call('get_content_snapshot', { kind: 'task', id }));
+  return { id, entry, generation, snapshot };
+}
+
+export function applyStagedTaskAggregate({ id, entry, generation, snapshot }) {
   const current = states.get(id);
+  if (current !== entry || current?.generation !== generation) return null;
   if (current) {
-    if (current.dirtyKeys.size || current.pendingCount) return current;
-    adoptSnapshot(current, snapshot, [], new Map());
+    if (current.dirtyKeys.size || current.pendingCount) return null;
+    if (current.baseline.revision !== snapshot.record.revision || current.baseline.profileId !== snapshot.profile_id) {
+      adoptSnapshot(current, snapshot, [], new Map());
+    }
     return current;
   }
-  const entry = makeEntry(snapshot);
-  states.set(id, entry);
-  return entry;
+  const created = makeEntry(snapshot);
+  states.set(id, created);
+  return created;
+}
+
+export function taskFieldAlreadySaved(taskId, field, value) {
+  const entry = states.get(Number(taskId));
+  return entry && !entry.dirtyKeys.has(`model.${field}`) &&
+    same(entry.baseline.snapshot.model[field], value);
+}
+
+function notifyTaskSettled(entry) {
+  if (!entry.pendingCount && !entry.dirtyKeys.size) {
+    window.dispatchEvent(new Event('tasks:editing-settled'));
+  }
 }
 
 export function registerCreatedTask(result) {
@@ -465,6 +489,7 @@ export async function mutateTaskAggregate(taskId, command, buildArgs, committedK
   };
   const pending = entry.queue.then(run, run).finally(() => {
     entry.pendingCount = Math.max(0, entry.pendingCount - 1);
+    notifyTaskSettled(entry);
   });
   entry.queue = pending.catch(() => {});
   return pending;
@@ -510,6 +535,7 @@ export async function discardTaskDraft(taskId) {
   entry.working = workingFromSnapshot(entry.baseline.snapshot);
   entry.issue = entry.unsafeDraftKey ? PROTECTED_DRAFT_MESSAGE : '';
   markTaskIssue(entry.id, entry.issue);
+  notifyTaskSettled(entry);
 }
 
 export function taskUnsafeDraft(taskId) {

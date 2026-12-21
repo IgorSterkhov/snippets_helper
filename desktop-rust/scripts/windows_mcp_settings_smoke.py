@@ -1,5 +1,6 @@
 """End-to-end QA of the settings screen in the guarded disposable Windows install."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -9,36 +10,53 @@ import tempfile
 import tomllib
 
 from mcp_codex_smoke import AppServer, clean_environment
+from windows_mcp_write_profile import exact_path, require
 
 
 def validate_setup(source, helper, endpoint):
     """Do not launch anything from UI text until it matches this exact test install."""
     if len(source) > 8192:
         raise ValueError("Unexpected setup size")
-    data = tomllib.loads(source)
-    if set(data) == {"mcp_servers"} and set(data["mcp_servers"]) == {"keyboard_helper"}:
+    try:
+        data = tomllib.loads(source)
+    except tomllib.TOMLDecodeError:
+        raise ValueError("Unexpected MCP client setup") from None
+    if (set(data) == {"mcp_servers"} and isinstance(data["mcp_servers"], dict)
+            and set(data["mcp_servers"]) == {"keyboard_helper"}):
         item = data["mcp_servers"]["keyboard_helper"]
         if (isinstance(item, dict) and set(item) == {"command", "args", "env_vars"}
                 and isinstance(item["command"], str)
-                and Path(item["command"]).is_absolute() and Path(item["command"]).is_file()
-                and Path(item["command"]).samefile(helper)
+                and Path(item["command"]) == helper
                 and item["args"] == ["--endpoint", endpoint]
                 and item["env_vars"] == ["KEYBOARD_HELPER_MCP_TOKEN"]):
+            try:
+                exact_path(Path(item["command"]))
+            except (OSError, RuntimeError):
+                raise ValueError("Unexpected installed helper") from None
             return "keyboard_helper"
     raise ValueError("Unexpected MCP client setup")
 
 
-def _read_in_codex(tmp, config, server_name, token, fixture):
-    runner_tmp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+READ_TOOLS = frozenset(("list_note_folders", "list_task_metadata", "get_record", "search_records"))
+
+
+@contextmanager
+def codex_client(tmp, config, server_name, token):
+    from windows_conflict_smoke import windows_roots
+
+    _, _, runner_tmp = windows_roots()
     codex = runner_tmp / "desktop-qa-codex/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin/codex.exe"
-    if not codex.is_file() or not tmp.is_relative_to(runner_tmp) or token in config:
-        raise ValueError("Missing client or unsafe configuration")
+    require(tmp.parent == runner_tmp and tmp.name.startswith("desktop-qa-") and token not in config
+            and re.fullmatch(r"[0-9a-f]{64}", token) is not None, "isolated Codex setup")
+    exact_path(tmp, directory=True)
+    exact_path(codex)
     # Only the setup shown to the user is written, to a fresh disposable
     # CODEX_HOME; the synthetic key travels in the child environment only.
     with tempfile.TemporaryDirectory(prefix="settings-client-", dir=tmp) as directory:
         root = Path(directory)
         env = clean_environment(root, token)
-        (Path(env["CODEX_HOME"]) / "config.toml").write_text(config, encoding="utf-8")
+        with (Path(env["CODEX_HOME"]) / "config.toml").open("x", encoding="utf-8") as stream:
+            stream.write(config)
         process = subprocess.Popen(
             [str(codex), "app-server", "--stdio", "-c", "analytics.enabled=false"],
             cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -51,26 +69,45 @@ def _read_in_codex(tmp, config, server_name, token, fixture):
             server.send({"method": "initialized"})
             session = server.rpc(2, "thread/start", {"cwd": directory, "ephemeral": True,
                                                      "sandbox": "read-only", "approvalPolicy": "never"})
-            def call(request_id, tool, arguments):
-                return server.rpc(request_id, "mcpServer/tool/call", {
-                    "threadId": session["thread"]["id"], "server": server_name,
+            thread = session["thread"]["id"]
+            request_id = 2
+
+            def rpc(method, args):
+                nonlocal request_id
+                request_id += 1
+                return server.rpc(request_id, method, {"threadId": thread, **args})
+
+            def call(tool, arguments):
+                return rpc("mcpServer/tool/call", {
+                    "server": server_name,
                     "tool": tool, "arguments": arguments,
                 })
-            folders = call(3, "list_note_folders", {}).get("structuredContent", {}).get("items", [])
-            if [r.get("uuid") for r in folders] != [fixture.folder]:
-                raise ValueError("The client did not receive exactly the selected folder")
-            result = call(4, "get_record", {"kind": "note", "uuid": fixture.note})
-            record = result.get("structuredContent", {})
-            if (result.get("isError") is not False or record.get("target", {}).get("uuid") != fixture.note
-                    or record.get("fields", {}).get("content") != "В среду 🌱"):
-                raise ValueError("Unexpected fixture result")
-            if call(5, "search_records", {"kind": "task"}).get("isError") is not True:
-                raise ValueError("The unchecked Tasks module was not denied")
+
+            def inventory():
+                response = rpc("mcpServerStatus/list", {"serverName": server_name, "detail": "toolsAndAuthOnly"})
+                rows = response.get("data", [])
+                require(len(rows) == 1 and rows[0]["name"] == server_name
+                        and not response.get("nextCursor") and isinstance(rows[0]["tools"], dict), "Codex inventory")
+                return frozenset(rows[0]["tools"])
+
+            yield call, inventory
         finally:
             server.close()
 
 
-def run_settings_acceptance(*, pw, installed_app, installed_bridge, db, tmp, fixture, app, page_named):
+def _read_in_codex(tmp, config, server_name, token, fixture):
+    with codex_client(tmp, config, server_name, token) as (call, inventory):
+        require(inventory() == READ_TOOLS, "read-only inventory")
+        folders = call("list_note_folders", {}).get("structuredContent", {}).get("items", [])
+        require([r.get("uuid") for r in folders] == [fixture.folder], "selected folder")
+        result = call("get_record", {"kind": "note", "uuid": fixture.note})
+        record = result.get("structuredContent", {})
+        require(result.get("isError") is False and record.get("target", {}).get("uuid") == fixture.note
+                and record.get("fields", {}).get("content") == "В среду 🌱", "read-only fixture result")
+        require(call("search_records", {"kind": "task"}).get("isError") is True, "unchecked Tasks module")
+
+
+def run_settings_acceptance(*, pw, installed_app, installed_bridge, db, tmp, fixture, app, page_named, staged_hash=None):
     stage = "I501"
     try:
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
@@ -118,3 +155,8 @@ def run_settings_acceptance(*, pw, installed_app, installed_bridge, db, tmp, fix
         # emit them, even in this synthetic fixture.
         raise RuntimeError("Windows installer acceptance failed at fixture " + stage) from None
     print("PASS: installed Settings granted a folder, generated a working Codex config, then revoked access.")
+    if staged_hash is not None:
+        from windows_mcp_installed_write import run_installed_write
+
+        return run_installed_write(pw=pw, installed_app=installed_app, installed_bridge=installed_bridge,
+                                   db=db, tmp=tmp, fixture=fixture, app=app, page_named=page_named, staged_hash=staged_hash)

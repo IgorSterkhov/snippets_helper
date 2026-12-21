@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Local MCP: issue a trusted key to let a client create and edit notes, snippets,
+  tasks, and checklist items only within the reviewed modules and exact Notes
+  folders. Inspect before/after changes and undo eligible records or batches
+  in the local Activity journal.
+
 - Desktop sync conflicts: compare a paused note or snippet, accept the
   rechecked server version locally, and recover the previous saved text as
   a separate unpublished copy. Existing public links keep their original UUID.

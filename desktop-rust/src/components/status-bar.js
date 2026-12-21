@@ -2,6 +2,8 @@ import { call } from '../tauri-api.js';
 import { showToast } from './toast.js';
 
 let barEl = null;
+let mcpActivity = null;
+let mcpUnreadRequest = 0;
 let syncTextEl = null;
 let syncDotEl = null;
 let updateTextEl = null;
@@ -58,6 +60,16 @@ export function createStatusBar() {
 
   barEl.appendChild(syncSection);
 
+  mcpActivity = document.createElement('button');
+  mcpActivity.type = 'button';
+  mcpActivity.className = 'sb-section sb-mcp';
+  mcpActivity.dataset.testid = 'mcp-activity';
+  mcpActivity.hidden = true;
+  mcpActivity.addEventListener('click', () => {
+    call('open_mcp_settings').catch(() => showToast(mcpActivity.dataset.openError, 'error'));
+  });
+  barEl.appendChild(mcpActivity);
+
   // Right: update
   const updateSection = document.createElement('div');
   updateSection.className = 'sb-section sb-update';
@@ -83,6 +95,28 @@ export function createStatusBar() {
       closeSyncPopup();
     }
   });
+}
+
+export async function refreshAgentUnread() {
+  if (!mcpActivity) return;
+  const started = ++mcpUnreadRequest;
+  try {
+    const [count, lang] = await Promise.all([
+      call('agent_unread_count'),
+      call('get_setting', {key:'ui_language'}).catch(() => null),
+    ]);
+    if (started !== mcpUnreadRequest) return;
+    mcpActivity.hidden = !Number.isSafeInteger(count) || count < 1;
+    if (mcpActivity.hidden) return;
+    const ru = lang === 'ru';
+    mcpActivity.textContent = `MCP · ${count}`;
+    mcpActivity.title = ru ? `Журнал MCP: непросмотренных изменений — ${count}` : `MCP activity: ${count} unread`;
+    mcpActivity.setAttribute('aria-label', mcpActivity.title);
+    mcpActivity.dataset.openError = ru ? 'Не удалось открыть настройки MCP.' : 'Could not open MCP settings.';
+  } catch {
+    // Older native builds cannot answer this command; leave the last count
+    // intact on a transient failure.
+  }
 }
 
 // ── Sync ──────────────────────────────────────────────────
@@ -401,6 +435,11 @@ function injectStyles() {
 .sb-section:hover {
   background: rgba(255,255,255,0.04);
 }
+.sb-mcp {
+  margin-inline-start: auto; margin-inline-end: 8px; border: 0;
+  color: var(--accent); background: transparent; font: inherit;
+}
+.sb-mcp[hidden] { display: none; }
 
 .sb-dot {
   width: 7px;

@@ -1,8 +1,10 @@
 //! Trusted dedicated-window commands. Never exposed over MCP.
 use crate::agent::{
+    journal,
     runtime::{Runtime, SelectableFolder, SettingsInput, SettingsStatus},
-    AgentError,
+    AgentError, RecordRef,
 };
+use crate::db::DbState;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -20,6 +22,10 @@ pub(crate) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/mcp-settings/view.js" => Some((
             "text/javascript; charset=utf-8",
             include_bytes!("../../../src/mcp-settings/view.js"),
+        )),
+        "/mcp-settings/history.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../../src/mcp-settings/history.js"),
         )),
         "/mcp-settings/view.css" => Some((
             "text/css; charset=utf-8",
@@ -57,24 +63,43 @@ pub async fn open_mcp_settings(app: AppHandle, window: WebviewWindow) -> Result<
     if window.label() != "main" {
         return Err("Open MCP from the main Settings window".into());
     }
+    let runtime = app.state::<Runtime>();
+    let _opening = runtime.lock_review_window_open().await;
     if let Some(window) = app.get_webview_window(LABEL) {
         window.show().map_err(|e| e.to_string())?;
         window.unminimize().map_err(|e| e.to_string())?;
         return window.set_focus().map_err(|e| e.to_string());
     }
     let url = URI.parse().map_err(|_| "Invalid MCP settings document")?;
-    WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::CustomProtocol(url))
+    let epoch = runtime.begin_write_review();
+    let built = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::CustomProtocol(url))
         .title("Local MCP · Keyboard Helper")
         .inner_size(760.0, 600.0)
         .min_inner_size(430.0, 380.0)
         .incognito(true)
         .always_on_top(window.is_always_on_top().unwrap_or(false))
+        .visible(false)
         .devtools(false)
         .on_navigation(|url| trusted_document(url) || url.as_str() == URI)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .build();
+    let dedicated = match built {
+        Ok(dedicated) => dedicated,
+        Err(e) => {
+            runtime.retire_write_review(epoch);
+            return Err(e.to_string());
+        }
+    };
+    let owner = app.clone();
+    dedicated.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+            if let Some(runtime) = owner.try_state::<Runtime>() {
+                runtime.retire_write_review(epoch);
+            }
+        }
+    });
+    dedicated.show().map_err(|e| e.to_string())?;
+    dedicated.set_focus().map_err(|e| e.to_string())
 }
 
 pub(crate) fn restrict<R: tauri::Runtime>(
@@ -87,7 +112,13 @@ pub(crate) fn restrict<R: tauri::Runtime>(
                 "agent_get_settings"
                     | "agent_set_settings"
                     | "agent_rotate_credential"
+                    | "agent_rotate_write_credential"
                     | "agent_revoke_credential"
+                    | "agent_list_operations"
+                    | "agent_get_operation"
+                    | "agent_mark_seen"
+                    | "agent_undo_operation"
+                    | "agent_undo_record"
             )
         {
             invoke.resolver.reject("Unavailable in the MCP settings window");
@@ -174,6 +205,75 @@ pub async fn agent_revoke_credential(
 ) -> Result<(), AgentError> {
     require_mcp_settings(&window)?;
     state.revoke().await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn agent_rotate_write_credential(
+    window: WebviewWindow,
+    state: State<'_, Runtime>,
+    review: String,
+    settings: SettingsInput,
+) -> Result<String, AgentError> {
+    require_mcp_settings(&window)?;
+    Ok(state.rotate_write(&review, settings).await?.token)
+}
+
+async fn journal_read<T: Send + 'static>(
+    db: DbState,
+    read: impl FnOnce(&rusqlite::Connection) -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    tokio::task::spawn_blocking(move || {
+        let mut conn = db.lock_recover();
+        let tx = conn.transaction()?;
+        read(&tx)
+    }).await.map_err(|_| AgentError::new("unavailable", "Journal worker is unavailable"))?
+}
+
+#[tauri::command]
+pub async fn agent_list_operations(window: WebviewWindow, state: State<'_, DbState>, before: Option<i64>, limit: Option<usize>) -> Result<String, AgentError> {
+    require_mcp_settings(&window)?;
+    journal_read(state.inner().clone(), move |conn| journal::list(conn, before, limit)).await
+}
+
+#[tauri::command]
+pub async fn agent_get_operation(window: WebviewWindow, state: State<'_, DbState>, operation_id: String) -> Result<String, AgentError> {
+    require_mcp_settings(&window)?;
+    journal_read(state.inner().clone(), move |conn| journal::detail(conn, &operation_id)).await
+}
+
+#[tauri::command]
+pub async fn agent_mark_seen(window: WebviewWindow, state: State<'_, DbState>, through: i64) -> Result<i64, AgentError> {
+    require_mcp_settings(&window)?;
+    let db = state.inner().clone();
+    tokio::task::spawn_blocking(move || journal::mark_seen(&mut db.lock_recover(), through))
+        .await.map_err(|_| AgentError::new("unavailable", "Journal worker is unavailable"))?
+}
+
+#[tauri::command]
+pub async fn agent_unread_count(window: WebviewWindow, state: State<'_, DbState>) -> Result<i64, AgentError> {
+    if window.label() != "main" || !window.url().is_ok_and(|url| {
+        #[cfg(windows)]
+        let origin = ("http", Some("khapp.localhost"));
+        #[cfg(not(windows))]
+        let origin = ("khapp", Some("localhost"));
+        (url.scheme(), url.host_str()) == origin && url.port().is_none()
+            && url.username().is_empty() && url.password().is_none()
+    }) {
+        return Err(AgentError::new("forbidden", "Only the main local window can read the badge count"));
+    }
+    journal_read(state.inner().clone(), journal::unread_count).await
+}
+
+#[tauri::command]
+pub async fn agent_undo_operation(window: WebviewWindow, state: State<'_, Runtime>, operation_id: String) -> Result<String, AgentError> {
+    require_mcp_settings(&window)?;
+    state.undo(operation_id, None).await
+}
+
+#[tauri::command]
+pub async fn agent_undo_record(window: WebviewWindow, state: State<'_, Runtime>, operation_id: String, target: RecordRef) -> Result<String, AgentError> {
+    require_mcp_settings(&window)?;
+    state.undo(operation_id, Some(target)).await
 }
 
 #[cfg(windows)]
@@ -302,6 +402,8 @@ mod tests {
                 has_credential: false,
                 endpoint: None,
                 endpoint_error: None,
+                trusted_writes_enabled: false,
+                write_review: None,
             },
             folders: vec![],
             folders_truncated: false,

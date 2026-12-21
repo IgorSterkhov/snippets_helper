@@ -6,6 +6,8 @@ use super::{
 use crate::db::{init_test_db, queries, DbState};
 use serde_json::{json, Value};
 
+mod write;
+
 fn frame(peer: &mut Peer, db: &DbState, request: Value) -> Option<Value> {
     peer.handle(db, &serde_json::to_vec(&request).unwrap())
 }
@@ -54,6 +56,20 @@ fn fixture() -> (DbState, String, RecordRef, RecordRef) {
             uuid: private.uuid,
         },
     )
+}
+
+#[test]
+fn stale_write_flag_does_not_elevate_an_existing_read_key() {
+    let (db, token, _, _) = fixture();
+    let host = hostname::get().unwrap();
+    db.lock_recover().execute(
+        "INSERT INTO app_settings(computer_id,setting_key,setting_value) VALUES(?1,?2,'true')",
+        rusqlite::params![host.to_string_lossy(), super::ui::TRUSTED_WRITES_KEY],
+    ).unwrap();
+    let mut peer = Peer::authenticate(&db, &token).unwrap();
+    initialize(&mut peer, &db, "2025-11-25");
+    let reply = peer.handle_with_commit(&db, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, |_| panic!("unexpected commit")).unwrap();
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
 }
 
 #[test]

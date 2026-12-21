@@ -4,6 +4,12 @@ import { call } from '../tauri-api.js';
 
 const i18n = {
   en: {
+    mcp_name: 'Local MCP: connection',
+    mcp_desc: 'In Settings → MCP choose Open MCP settings. Select modules and exact Notes folders (subfolders separately), then enable read access. Enabled scope is not a working key: issue a credential, reveal and copy it, and wait for the local endpoint. Copy the tokenless setup and follow the native Codex or WSL2 Linux CLI instructions: add the block to config.toml and pass the key privately to a new process, never in config or global environment. The key is shown only when issued; protect clipboard history. Rotate a lost key; the old key stops immediately. Revoke closes connections while retaining selections; Disable also revokes the key. Saving changed permissions revokes a trusted write key. The app must remain running; tray is OK. Exit stops the listener but keeps the saved credential, which can work again on reopening. CLI setup does not prove Codex Desktop GUI works.',
+    mcp_write_name: 'Local MCP: trusted changes',
+    mcp_write_desc: 'In MCP settings use Issue trusted write key (or Replace with trusted write key), review the exact saved scope and confirm. The client can create and edit notes, snippets, tasks and checklist items without per-change confirmation, only in the reviewed modules and exact Notes folders. MCP cannot delete or publish records or change a snippet’s Obsidian note link. Activity journal and undo are local and remain available when access is disabled; they are not accessible through MCP. Inspect before, after and current values and undo an eligible record or operation. Later changes can block undo; refresh and compare. Group undo is all-or-nothing; after individual undo, undo remaining eligible records individually. Unchanged records created by the operation are deleted on undo. Undo is logged and has no redo; a task and its children restore together.',
+    mcp_backup_name: 'Local MCP: recovery and sharing',
+    mcp_backup_desc: 'The local journal and full-profile SQLite copies may contain private content. Before the first trusted MCP write or journal undo of each UTC day, a verified copy is made in agent-backups beside the profile database; the last seven daily copies are retained. If the required copy cannot be created or verified, the write or undo is refused. Ordinary app saves have no such backup guarantee. These copies are for recovery, not selective undo or automatic restore. Sync can propagate changes and undo; journal sync status describes a sync pass, not delivery of a particular change. Existing public links can update after sync, and undo cannot erase what others already saw. Telegra.ph snapshots require manual update. MCP permissions do not restrict other software running as your user or access to files outside MCP.',
     modal_title: 'Help',
     features_title: 'Features',
     hotkeys_title: 'Hotkeys',
@@ -84,6 +90,12 @@ const i18n = {
     changelog_error: 'Failed to load changelog.',
   },
   ru: {
+    mcp_name: 'Локальный MCP: подключение',
+    mcp_desc: 'В Settings → MCP нажмите «Открыть настройки MCP». Выберите модули и конкретные папки заметок (вложенные отдельно), затем включите доступ на чтение. Включённая область не означает рабочий ключ: выпустите ключ, покажите и скопируйте его, дождитесь локального канала. Скопируйте настройки без ключа и следуйте инструкциям для нативного Codex или WSL2 Linux CLI: добавьте блок в config.toml и передайте ключ приватно новому процессу, не сохраняя его в конфигурации или глобальной среде. Ключ показывается только при выпуске; берегите историю буфера обмена. При потере замените ключ: старый сразу перестанет работать. Отзыв закрывает подключения, сохраняя выбор; отключение также отзывает ключ. Сохранение изменённых разрешений отзывает доверенный ключ записи. Приложение должно работать; трей допустим. Выход останавливает канал, но сохраняет сохранённый ключ, который может снова работать после запуска. Настройка CLI не доказывает работу GUI Codex Desktop.',
+    mcp_write_name: 'Локальный MCP: доверенные изменения',
+    mcp_write_desc: 'В настройках MCP выберите «Выпустить ключ для правок» (или «Разрешить правки и заменить ключ»), проверьте точную сохранённую область и подтвердите. Клиент может создавать и редактировать заметки, сниппеты, задачи и пункты чек-листов без подтверждения каждой правки, но только в проверенных модулях и конкретных папках заметок. Через MCP нельзя удалять или публиковать записи и менять привязку сниппета к заметке Obsidian. Журнал изменений и отмена локальны, доступны при отключённом доступе, но недоступны через MCP. Сравните значения до, после и текущие и отмените доступную запись или операцию. Более поздние изменения могут запретить отмену; обновите данные и сравните. Групповая отмена выполняется целиком или не выполняется; после одиночной отмены остальные доступные записи отменяются по одной. Созданные записи удаляются при отмене только если не изменились. Отмена записывается в журнал, повтора нет; задача и дочерние элементы восстанавливаются вместе.',
+    mcp_backup_name: 'Локальный MCP: копии и публикация',
+    mcp_backup_desc: 'Локальный журнал и полные копии SQLite профиля могут содержать личные данные. Перед первой доверенной записью MCP или отменой из журнала каждого дня UTC проверенная копия создаётся в agent-backups рядом с базой профиля; хранятся последние семь дневных копий. Если нужную копию нельзя создать или проверить, запись или отмена не выполняется. Для обычных сохранений такой гарантии нет. Это копии для восстановления, а не выборочная отмена или автоматическое восстановление. Синхронизация может распространить правки и отмену; статус журнала относится к циклу, а не доставке конкретного изменения. Существующие публичные ссылки могут обновиться после синхронизации, а отмена не сотрёт уже увиденное. Снимки Telegra.ph обновляются вручную. Разрешения MCP не ограничивают другие программы от вашего имени или доступ к файлам вне MCP.',
     modal_title: 'Справка',
     features_title: 'Функции',
     hotkeys_title: 'Горячие клавиши',
@@ -335,6 +347,9 @@ function renderFeatures(container, lang) {
   container.innerHTML = '';
 
   const features = [
+    { name: t(lang, 'mcp_name'), desc: t(lang, 'mcp_desc') },
+    { name: t(lang, 'mcp_write_name'), desc: t(lang, 'mcp_write_desc') },
+    { name: t(lang, 'mcp_backup_name'), desc: t(lang, 'mcp_backup_desc') },
     { name: t(lang, 'detached_windows_name'), desc: t(lang, 'detached_windows_desc') },
     { name: t(lang, 'sidebar_groups_name'), desc: t(lang, 'sidebar_groups_desc') },
     { name: t(lang, 'view_history_name'), desc: t(lang, 'view_history_desc') },
