@@ -189,6 +189,13 @@ jobs:
             test_windows_mcp_sync_peer.StartupDefaultsTest.test_only_exact_fresh_defaults_can_enter_allowlist `
             test_windows_mcp_installed_write.DeliveryEvidenceTest.test_requires_fresh_exact_ack_then_controlled_pull `
             test_windows_mcp_installed_write.DenialEvidenceTest.test_distinguishes_authentication_unavailable_and_an_unknown_outcome `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_suppressed_context_reports_actual_locations_without_exception_text `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_reads_linked_metadata_without_invoking_custom_accessors `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_location_collection_failure_does_not_replace_the_installer_code `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_accepts_only_exact_approved_source_paths `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_bounds_traceback_walk_before_an_allowlisted_deep_frame `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_bounds_exception_chain_and_reports_cyclic_shared_frames_once `
+            test_windows_mcp_installed_write.FailureAnnotationTest.test_only_plain_exact_public_failure_markers_are_emitted `
             test_windows_mcp_installed_write.PublicationProxyTest.test_local_deny_proxy_observes_telegraph_and_never_tunnels
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2
@@ -205,7 +212,11 @@ jobs:
             'PASS: native Windows WebView2 rejected a stale choice, accepted a fresh version, and restored once after restart.',
             'PASS: installed MCP trusted writes and recovery'
           )
-          $lines | Where-Object { $_ -cin $markers -or $_ -match '^::error::(Windows fixture failed at (gui|install):[0-9]+( -> (gui|install):[0-9]+)*|Windows installer acceptance failed at fixture I[0-9]{3}|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)$' } | Write-Output
+          $location = '(?:gui|install|write|ui|tray):[1-9][0-9]{0,9}'
+          $diagnostic = '\A::error::(?:Windows fixture failed at ' + $location + '(?: -> ' + $location + '){0,23}' +
+            '|Windows installer acceptance failed at fixture I[0-9]{3}' +
+            '|BLOCKED: same-token public link evidence not established|Unexpected desktop publication attempt)\z'
+          $lines | Where-Object { $_ -cin $markers -or $_ -cmatch $diagnostic } | Write-Output
           if ($result -ne 0) { exit $result }
           foreach ($marker in $markers) {
             if (@($lines | Where-Object { $_ -ceq $marker }).Count -ne 1) {

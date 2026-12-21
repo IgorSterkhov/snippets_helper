@@ -424,6 +424,45 @@ def main(require_installer=False):
         print("PASS: installed MCP trusted writes and recovery")
 
 
+def failure_locations(exc):
+    # Match exact checkout filenames, without resolving an untrusted name or
+    # asking traceback/linecache to load source. Keep the CI filter in sync.
+    root = os.path.dirname(os.path.abspath(__file__))
+    sources = {os.path.join(root, filename): alias for filename, alias in (
+        ("windows_conflict_smoke.py", "gui"),
+        ("windows_mcp_install_smoke.py", "install"),
+        ("windows_mcp_installed_write.py", "write"),
+        ("windows_mcp_installed_ui.py", "ui"),
+        ("windows_mcp_tray.py", "tray"),
+    )}
+    frames, seen_frames, seen_errors = [], set(), set()
+    for _ in range(8):  # Bounded even when every linked error has no approved frames.
+        if exc is None or id(exc) in seen_errors:
+            break
+        seen_errors.add(id(exc))
+        # Exception subclasses can override these attributes. Read the actual
+        # BaseException slots, without calling subclass code during reporting.
+        tb = BaseException.__traceback__.__get__(exc)
+        for _ in range(32):  # Count all frames, not just ones we can report.
+            if tb is None:
+                break
+            filename = tb.tb_frame.f_code.co_filename
+            alias = sources.get(filename) if type(filename) is str else None
+            line = tb.tb_lineno
+            if alias is not None and type(line) is int and 0 < line <= 9_999_999_999:
+                frame = (alias, line)
+                if frame not in seen_frames:
+                    seen_frames.add(frame)
+                    frames.append(f"{alias}:{line}")
+                    if len(frames) == 24:
+                        return frames
+            tb = tb.tb_next
+        # `from None` hides the context from normal formatting but retains it.
+        cause = BaseException.__cause__.__get__(exc)
+        exc = cause if cause is not None else BaseException.__context__.__get__(exc)
+    return frames
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
@@ -433,17 +472,25 @@ if __name__ == "__main__":
     except Exception as exc:
         # Public check annotation: only source line numbers, never exception
         # text, process arguments, test note bodies or session credentials.
-        import traceback
         if os.environ.get("GITHUB_ACTIONS") == "true":
-            sources = {Path(__file__).resolve(): "gui",
-                       Path(__file__).resolve().with_name("windows_mcp_install_smoke.py"): "install"}
-            frames = [f"{sources[Path(f.filename).resolve()]}:{f.lineno}"
-                      for f in traceback.extract_tb(exc.__traceback__) if Path(f.filename).resolve() in sources]
-            print("::error::Windows fixture failed at " + " -> ".join(frames), flush=True)
-            if re.fullmatch(r"Windows installer acceptance failed at fixture I[0-9]{3}", str(exc)):
-                print("::error::" + str(exc), flush=True)
-                if str(exc).endswith(("I602", "I609", "I611")):
-                    print("::error::BLOCKED: same-token public link evidence not established", flush=True)
-            if str(exc) == "Unexpected desktop publication attempt":
-                print("::error::Unexpected desktop publication attempt", flush=True)
+            try:
+                frames = failure_locations(exc)
+            except Exception:
+                # Optional location diagnostics must not hide the fixed failure
+                # marker or turn a redacted failure into a raw traceback.
+                frames = []
+            if frames:
+                print("::error::Windows fixture failed at " + " -> ".join(frames), flush=True)
+            # The fixture emits these markers as plain RuntimeErrors. Never
+            # call an arbitrary exception formatter or print its arguments.
+            if type(exc) is RuntimeError and len(exc.args) == 1 and type(exc.args[0]) is str:
+                message = exc.args[0]
+                installed = re.fullmatch(r"Windows installer acceptance failed at fixture (I[0-9]{3})", message)
+                if installed:
+                    code = installed[1]
+                    print("::error::Windows installer acceptance failed at fixture " + code, flush=True)
+                    if code in {"I602", "I609", "I611"}:
+                        print("::error::BLOCKED: same-token public link evidence not established", flush=True)
+                elif message == "Unexpected desktop publication attempt":
+                    print("::error::Unexpected desktop publication attempt", flush=True)
         raise SystemExit(1) from None

@@ -621,13 +621,39 @@ mod windows {
     #[cfg(test)]
     #[test]
     fn windows_backup_accepts_inherited_owner_system_aces() {
+        use windows_sys::Win32::Security::INHERITED_ACE;
+
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("backups");
         let _dir = open_private_directory(&dir).unwrap();
         let path = dir.join("inherited.sqlite3");
-        // Supply an empty, unprotected DACL so that all effective ACEs come
-        // from the existing private-directory inheritance policy.
-        drop(create_backup_with_dacl(&path, "D:").unwrap());
+        // Specify the owner without a DACL, allowing the parent to supply it.
+        let file = create_backup_with_dacl(&path, "").unwrap();
+        unsafe {
+            let mut sd = LocalAllocation(ptr::null_mut());
+            let mut dacl = ptr::null_mut();
+            let status = GetSecurityInfo(
+                file.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd.0,
+            );
+            assert_eq!(status, 0, "GetSecurityInfo failed: {status}");
+            assert!(!sd.0.is_null());
+            assert!(!dacl.is_null() && IsValidAcl(dacl) != 0);
+            assert!((*dacl).AceCount > 0, "expected inherited ACEs");
+            for index in 0..u32::from((*dacl).AceCount) {
+                let mut ace = ptr::null_mut();
+                assert_ne!(GetAce(dacl, index, &mut ace), 0);
+                assert!(!ace.is_null());
+                assert_ne!(u32::from((*ace.cast::<ACE_HEADER>()).AceFlags) & INHERITED_ACE, 0);
+            }
+        }
+        drop(file);
         open_backup_file(&path, 1).expect("inherited owner and SYSTEM ACEs are private");
     }
 
