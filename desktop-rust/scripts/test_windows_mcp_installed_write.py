@@ -1143,10 +1143,82 @@ class TrayOverflowTest(unittest.TestCase):
             self.assertEqual(options, {"cwd": fixture.system_directory, "env": {"SystemRoot": str(fixture.windows_directory)},
                                        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                                        "stderr": subprocess.DEVNULL, "timeout": 3, "creationflags": 0x08000000})
-            return subprocess.CompletedProcess(args, 2)  # Existing element, not a UIA Button.
+            return subprocess.CompletedProcess(args, 11)  # Existing element, not a UIA Button.
 
         with patch.object(subprocess, "run", side_effect=run):
             self.assert_refused(fixture, "chevron UI Automation control type")
+
+    def test_uia_failures_have_distinct_redacted_native_locations(self):
+        cli = FailureAnnotationTest()
+        cases = (
+            ("start", "tray overflow UI Automation could not start"),
+            ("timeout", "tray overflow UI Automation child timed out"),
+            ("before", "tray overflow UI Automation deadline before start"),
+            ("after", "tray overflow UI Automation returned after deadline"),
+            (3, "tray overflow UI Automation assembly load failed"),
+            (4, "tray overflow UI Automation element lookup failed"),
+            (5, "tray overflow UI Automation property checks failed"),
+            (-1, "tray overflow UI Automation unexpected child status"),
+            (10, "tray overflow chevron UI Automation identity"),
+            (11, "tray overflow chevron UI Automation control type"),
+        )
+        locations, reasons = {}, {}
+        for outcome, _ in cases:
+            fixture = OverflowFixture()
+            fixture.controller.chevron_identity = tray.OwnedWindows.chevron_identity.__get__(fixture.controller)
+            out = StringIO()
+            if outcome == "before":
+                def slow_native_path(buf, size):
+                    fixture.now = 15.0
+                    return fixture.write_path(buf, fixture.system_directory)
+                fixture.controller.system_directory = slow_native_path
+
+            def child(args, **options):
+                self.assertEqual((options["stdin"], options["stdout"], options["stderr"]), (subprocess.DEVNULL,) * 3)
+                if outcome == "start":
+                    raise OSError(cli.marker)
+                if outcome == "timeout":
+                    raise subprocess.TimeoutExpired(cli.marker, 3, output=cli.marker, stderr=cli.marker)
+                if outcome == "after":
+                    fixture.now = 15.0
+                    return subprocess.CompletedProcess(args, 0, stdout=cli.marker, stderr=cli.marker)
+                return subprocess.CompletedProcess(args, outcome, stdout=fixture.notice + cli.marker, stderr=cli.marker)
+
+            def fail():
+                try:
+                    self.run_tray(fixture, "Открыть", out)
+                except RuntimeError as error:
+                    self.assertIsNone(error.__context__)
+                    reasons[outcome] = str(error)
+                    raise RuntimeError("Windows installer acceptance failed at fixture I605") from None
+
+            with patch.object(subprocess, "run", side_effect=child) as run:
+                observed, lines = cli.cli_failure(fail)
+            self.assertEqual(run.call_count, int(outcome != "before"))
+            self.assertEqual(lines, ["::error::Windows installer acceptance failed at fixture I605"])
+            self.assertEqual((out.getvalue(), fixture.clicks, fixture.posts, fixture.cancels), ("", [], [], []))
+            self.assertRegex(observed[-1], r"\Atray:[1-9][0-9]*\Z")
+            locations[outcome] = observed[-1]
+
+        self.assertEqual(len(set(locations.values())), len(cases), locations)
+        self.assertEqual(reasons, {outcome: "Windows write fixture guard: " + reason for outcome, reason in cases})
+
+    def test_uia_ignores_untrusted_output_and_rejects_non_integer_status(self):
+        for outcome in (0, False):
+            with self.subTest(outcome=outcome):
+                fixture = OverflowFixture()
+                fixture.controller.chevron_identity = tray.OwnedWindows.chevron_identity.__get__(fixture.controller)
+                spoofed = fixture.notice + FailureAnnotationTest.marker
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], outcome, stdout=spoofed, stderr=spoofed)):
+                    if outcome is False:
+                        self.assert_refused(fixture, "UI Automation malformed child result")
+                    else:
+                        out = StringIO()
+                        self.run_tray(fixture, "Открыть", out)
+                        self.assertEqual(len(fixture.clicks), 1)
+                        self.assertEqual([post[2:4] for post in fixture.posts], [(6002, 0), (0x0111, 37001)])
+                        self.assertEqual(out.getvalue(), fixture.notice)
 
     def test_failures_keep_fixed_stage_and_distinct_tray_locations_without_output_data(self):
         cli = FailureAnnotationTest()

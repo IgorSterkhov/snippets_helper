@@ -311,33 +311,51 @@ class OwnedWindows:
         # NativeWindowHandle is a signed Int32; compare the unsigned HWND bits.
         script = f"""
 $ErrorActionPreference = 'Stop'
+$stage = 3
 try {{
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $stage = 4
     # Reflection provides a managed caller for .NET UIA's default proxy initialization.
     $element = [System.Windows.Automation.AutomationElement].GetMethod('FromHandle').Invoke($null, [object[]]@([IntPtr]([long]{hwnd})))
+    if ($null -eq $element) {{ exit 4 }}
+    $stage = 5
     $item = $element.Current
-    if ($item.ProcessId -ne {pid} -or (([long]$item.NativeWindowHandle) -band 4294967295L) -ne {hwnd}) {{ exit 1 }}
-    if ($item.ControlType.Id -ne 50000) {{ exit 2 }}
+    if ($item.ProcessId -ne {pid} -or (([long]$item.NativeWindowHandle) -band 4294967295L) -ne {hwnd}) {{ exit 10 }}
+    if ($item.ControlType.Id -ne 50000) {{ exit 11 }}
     if ([string]::Equals($item.Name, 'Notification Chevron', [StringComparison]::OrdinalIgnoreCase) -or
         [string]::Equals($item.Name, 'Show hidden icons', [StringComparison]::OrdinalIgnoreCase)) {{ exit 0 }}
-}} catch {{ exit 3 }}
-exit 1
+}} catch {{ exit $stage }}
+exit 10
 """
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
+        require(remaining > 0, "tray overflow UI Automation deadline before start")
+        launch_failed = timed_out = False
+        result = None
         try:
             result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-NoLogo",
                                      "-EncodedCommand", encoded], cwd=system, env={"SystemRoot": str(root)},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     timeout=min(3, remaining), creationflags=0x08000000)  # CREATE_NO_WINDOW
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if time.monotonic() >= deadline:
-            return None
-        require(result.returncode != 2, "tray overflow chevron UI Automation control type")
-        return result.returncode == 0 if result.returncode in (0, 1) else None
+        except OSError:
+            launch_failed = True
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        # Report only fixed source locations, outside the handlers so raw
+        # exceptions (including any child data) are not kept in the chain.
+        require(not launch_failed, "tray overflow UI Automation could not start")
+        require(not timed_out, "tray overflow UI Automation child timed out")
+        require(time.monotonic() < deadline, "tray overflow UI Automation returned after deadline")
+        require(type(result) is subprocess.CompletedProcess and type(result.returncode) is int,
+                "tray overflow UI Automation malformed child result")
+        status = result.returncode
+        require(status != 3, "tray overflow UI Automation assembly load failed")
+        require(status != 4, "tray overflow UI Automation element lookup failed")
+        require(status != 5, "tray overflow UI Automation property checks failed")
+        require(status != 11, "tray overflow chevron UI Automation control type")
+        # Do not mistake PowerShell's generic nonzero exit for a verified mismatch.
+        require(status in (0, 10), "tray overflow UI Automation unexpected child status")
+        return status == 0
 
     def overflow_windows(self, shell, shell_identity, process):
         require(self.wait_handle(process, 0) == 0x102, "tray overflow Explorer process")  # WAIT_TIMEOUT: still live
