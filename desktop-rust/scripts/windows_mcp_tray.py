@@ -11,6 +11,9 @@ from windows_conflict_smoke import windows_roots
 from windows_mcp_write_profile import exact_path, file_id, require
 
 
+E_FAIL = -2147467259
+
+
 class MENUINFO(ctypes.Structure):
     _fields_ = [("size", W.DWORD), ("rect", W.RECT), ("menu", W.HMENU), ("window", W.HWND), ("flags", W.DWORD)]
 
@@ -43,18 +46,26 @@ def wait_for(predicate, stage, *, seconds=15):
 
 
 def popup_timeout(state):
-    cursor, rect = state
+    cursor, hr, shell_window_seen = state
     # Keep these separate source locations for the CI redactor. Unavailable
     # means only that this controller could not observe a prerequisite.
-    if cursor is None or rect is None:
+    if cursor is None or hr is None:
         require(False, "tray popup timeout: diagnostic unknown")
-    if not cursor and not rect:
+    if cursor is False and hr != 0:
         require(False, "tray popup timeout: cursor and shell icon rect unavailable")
-    if not cursor:
+    if cursor is False:
         require(False, "tray popup timeout: cursor unavailable")
-    if not rect:
-        require(False, "tray popup timeout: shell icon rect unavailable")
-    require(False, "tray popup timeout: both prerequisites available")
+    if hr == 0:  # S_OK
+        require(False, "tray popup timeout: both prerequisites available")
+    if hr == 1:  # S_FALSE does not establish why the rectangle is unavailable.
+        require(False, "tray popup timeout: shell icon rect S_FALSE")
+    if hr == E_FAIL:
+        if shell_window_seen is True:
+            require(False, "tray popup timeout: shell icon rect E_FAIL; shell window observed")
+        if shell_window_seen is False:
+            require(False, "tray popup timeout: shell icon rect E_FAIL; shell window not observed")
+        require(False, "tray popup timeout: shell icon rect E_FAIL; shell window unknown")
+    require(False, "tray popup timeout: shell icon rect other HRESULT")
 
 
 class OwnedWindows:
@@ -88,9 +99,13 @@ class OwnedWindows:
         self.menu_id = bind(user, "GetMenuItemID", W.UINT, W.HMENU, ctypes.c_int)
         self.image = bind(kernel, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD,
                           W.LPWSTR, ctypes.POINTER(W.DWORD))
-        self.get_cursor_pos = self.shell_rect = self._rect_pending = None
+        self.get_cursor_pos = self.shell_rect = self.get_shell_window = self._rect_pending = None
         try:
             self.get_cursor_pos = bind(user, "GetCursorPos", W.BOOL, ctypes.POINTER(POINT))
+        except (AttributeError, OSError):
+            pass
+        try:
+            self.get_shell_window = bind(user, "GetShellWindow", W.HWND)
         except (AttributeError, OSError):
             pass
         try:
@@ -170,8 +185,8 @@ class OwnedWindows:
         wait_for(lambda: self.find(self.title, name) == hwnd and not self.visible(hwnd), "main window hidden")
         return hwnd
 
-    def probe_rect(self, owner, thread, seconds):
-        if self.shell_rect is None:
+    def probe_rect(self, owner, thread, sample_until, *, terminal):
+        if self.shell_rect is None or time.monotonic() >= sample_until:
             return None
         if self._rect_pending is not None:
             probe_owner, probe_thread, replies = self._rect_pending
@@ -196,25 +211,38 @@ class OwnedWindows:
                 except Exception as error:
                     replies.put((None, error))
                     return
+                if time.monotonic() >= sample_until:
+                    replies.put((None, None))
+                    return
                 # tray-icon 0.21.3: the one TrayIconBuilder::new takes counter
                 # 1; the Windows icon takes 2. This ID is diagnostic only.
                 try:
                     identifier = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), owner, 2)
-                    available = self.shell_rect(ctypes.byref(identifier), ctypes.byref(RECT())) == 0  # S_OK
+                    hr = self.shell_rect(ctypes.byref(identifier), ctypes.byref(RECT()))
                 except Exception:
-                    available = None
-                replies.put((available, None))
+                    hr = None
+                shell_window_seen = None
+                if (terminal and hr == E_FAIL and self.get_shell_window is not None
+                        and time.monotonic() < sample_until):
+                    try:
+                        shell_window_seen = bool(self.get_shell_window())
+                    except Exception:
+                        pass
+                replies.put(((hr, shell_window_seen), None))
 
-            # Explorer may not respond. Keep at most one read-only shell call
-            # outstanding, and never let it block dispatch or timeout reporting.
+            # Keep at most one read-only shell sample outstanding. A hung
+            # native call leaves the entire sample unknown.
             try:
                 threading.Thread(target=read_rect, daemon=True).start()
             except (RuntimeError, OSError):
                 return None
             self._rect_pending = owner, thread, replies
         probe_owner, probe_thread, replies = self._rect_pending
+        remaining = sample_until - time.monotonic()
+        if remaining <= 0:
+            return None
         try:
-            available, error = replies.get(timeout=seconds)
+            result, error = replies.get(timeout=remaining)
         except Empty:
             return None
         self._rect_pending = None
@@ -222,15 +250,16 @@ class OwnedWindows:
             return None
         if error is not None:
             raise error
-        return available
+        return result if time.monotonic() < sample_until else None
 
-    def probe_popup_dependencies(self, owner, thread, seconds):
+    def probe_popup_dependencies(self, owner, thread, sample_until, *, terminal=False):
         try:
             # The input-desktop check applies to the calling thread.
             cursor = bool(self.get_cursor_pos(ctypes.byref(POINT()))) if self.get_cursor_pos else None
         except Exception:
             cursor = None
-        return cursor, self.probe_rect(owner, thread, seconds)
+        hr, shell_window_seen = self.probe_rect(owner, thread, sample_until, terminal=terminal) or (None, None)
+        return cursor, hr, shell_window_seen
 
     def tray(self, action):
         require(action in ("Открыть", "Выход"), "tray action")
@@ -247,10 +276,10 @@ class OwnedWindows:
         start = time.monotonic()
         deadline = start + 15
         ready_until = start + 1
-        while (remaining := ready_until - time.monotonic()) > 0:
+        while time.monotonic() < ready_until:
             require(find_popup() is None, "tray menu initially closed")
-            state = self.probe_popup_dependencies(owner, thread, min(0.05, remaining))
-            if False not in state:
+            cursor, hr, _ = self.probe_popup_dependencies(owner, thread, min(time.monotonic() + 0.05, ready_until))
+            if cursor is not False and (hr is None or hr == 0):
                 break
             remaining = ready_until - time.monotonic()
             if remaining > 0:
@@ -264,19 +293,20 @@ class OwnedWindows:
         popup = None
         while time.monotonic() < deadline:
             candidate = find_popup()
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 break
             if candidate:
                 popup = candidate
                 break
             if timeout_state is None and remaining <= 0.25:
-                timeout_state = self.probe_popup_dependencies(owner, thread, min(0.05, remaining))
+                timeout_state = self.probe_popup_dependencies(owner, thread, min(now + 0.05, deadline), terminal=True)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.1, remaining))
         if popup is None:
-            popup_timeout(timeout_state or (None, None))
+            popup_timeout(timeout_state or (None, None, None))
 
         def read_menu():
             info = MENUINFO(size=ctypes.sizeof(MENUINFO))

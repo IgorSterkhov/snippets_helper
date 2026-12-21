@@ -32,12 +32,14 @@ class TrayFixture:
         self.owner_thread = self.thread
         self.cursor = lambda: True
         self.rect = lambda: 0
+        self.shell_window = lambda: 0
         self.show_after = None
         self.show_delay = 0.0
         self.on_post = lambda: True
         self.posts, self.cancels, self.probes = [], [], []
         self.rect_inputs = []
         self.cursor_sizes = []
+        self.shell_window_probes = []
         controller = self.controller
         controller.alive = lambda: None
         controller.callback = lambda callback: callback
@@ -47,6 +49,7 @@ class TrayFixture:
         controller.class_name = self.class_name
         controller.get_cursor_pos = self.get_cursor_pos
         controller.shell_rect = self.shell_rect
+        controller.get_shell_window = self.get_shell_window
         controller._rect_pending = None
         controller.post = self.post
         controller.send_timeout = self.cancel
@@ -94,6 +97,10 @@ class TrayFixture:
                                  bytes(identity.guidItem), ctypes.sizeof(output._obj),
                                  type(identity).hWnd.offset, type(identity).guidItem.offset))
         return self.rect()
+
+    def get_shell_window(self):
+        self.shell_window_probes.append((self.now, len(self.posts)))
+        return self.shell_window()
 
     def post(self, hwnd, message, wparam, lparam):
         self.posts.append((self.now, hwnd, message, wparam, lparam))
@@ -308,36 +315,72 @@ class FailureAnnotationTest(unittest.TestCase):
         def fail_probe():
             raise OSError(self.marker)
 
+        def present():
+            return 0x100000005 if ctypes.sizeof(ctypes.c_void_p) == 8 else 5
+
+        def absent():
+            return None  # ctypes HWND restype returns None for NULL.
+
+        e_fail = -2147467259
         outcomes = (
-            (lambda: False, lambda: 0),
-            (lambda: True, lambda: -2147467259),  # E_FAIL, not S_OK
-            (lambda: False, lambda: -2147467259),
-            (lambda: True, lambda: 0),
-            (fail_probe, lambda: 0),
+            ("cursor unavailable", False, 0, present, 0),
+            ("cursor and shell icon rect unavailable", False, 1, present, 0),
+            ("cursor and shell icon rect unavailable", False, e_fail, present, 1),
+            ("both prerequisites available", True, 0, present, 0),
+            ("shell icon rect S_FALSE", True, 1, present, 0),
+            ("shell icon rect E_FAIL; shell window observed", True, e_fail, present, 1),
+            ("shell icon rect E_FAIL; shell window not observed", True, e_fail, absent, 1),
+            ("shell icon rect E_FAIL; shell window unknown", True, e_fail, fail_probe, 1),
+            ("shell icon rect E_FAIL; shell window unknown", True, e_fail, None, 0),
+            ("shell icon rect other HRESULT", True, -2147024809, present, 0),  # E_INVALIDARG
+            ("diagnostic unknown", True, fail_probe, present, 0),
+            ("diagnostic unknown", fail_probe, 0, present, 0),
         )
-        terminal_locations = set()
-        for cursor, rect in outcomes:
-            fixture = TrayFixture()
-            fixture.cursor, fixture.rect = cursor, rect
-            fixture.on_post = lambda: False
+        terminal_locations = {}
+        expected_classes = {reason for reason, *_ in outcomes}
+        for reason, cursor, rect, shell, shell_calls in outcomes:
+            with self.subTest(reason=reason, cursor=cursor, rect=rect, shell_calls=shell_calls):
+                fixture = TrayFixture()
+                fixture.cursor = cursor if callable(cursor) else lambda: cursor
+                fixture.shell_window = shell
+                if shell is None:
+                    fixture.controller.get_shell_window = None
+                fixture.on_post = lambda: False
 
-            def fail():
-                try:
-                    write.read_record(lambda *_: fixture.controller.tray("Открыть"), "note", "synthetic")
-                except RuntimeError:
-                    raise RuntimeError("Windows installer acceptance failed at fixture I605") from None
+                def native_rect():
+                    if not fixture.posts:
+                        return 1 if rect == e_fail else e_fail
+                    return rect() if callable(rect) else rect
 
-            with (patch.object(tray, "time", fixture),
-                  patch.object(threading, "Thread", InlineProbeThread)):
-                locations, other = self.cli_failure(fail)
-            self.assertEqual(other, ["::error::Windows installer acceptance failed at fixture I605"])
-            self.assertEqual([entry.split(":")[0] for entry in locations[:2]], ["gui", "write"])
-            self.assertTrue(locations[-1].startswith("tray:"))
-            terminal_locations.add(locations[-1])
-            self.assertAlmostEqual(fixture.now, 15.0)
-            self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
-            self.assertEqual(fixture.cancels, [])
-        self.assertEqual(len(terminal_locations), len(outcomes))
+                fixture.rect = native_rect
+                errors = []
+
+                def fail():
+                    try:
+                        write.read_record(lambda *_: fixture.controller.tray("Открыть"), "note", "synthetic")
+                    except RuntimeError as error:
+                        errors.append(str(error))
+                        raise RuntimeError("Windows installer acceptance failed at fixture I605") from None
+
+                with (patch.object(tray, "time", fixture),
+                      patch.object(threading, "Thread", InlineProbeThread)):
+                    locations, other = self.cli_failure(fail)
+                self.assertEqual(other, ["::error::Windows installer acceptance failed at fixture I605"])
+                self.assertEqual([entry.split(":")[0] for entry in locations[:2]], ["gui", "write"])
+                self.assertTrue(locations[-1].startswith("tray:"))
+                terminal_locations.setdefault(reason, set()).add(locations[-1])
+                self.assertAlmostEqual(fixture.now, 15.0)
+                self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+                self.assertEqual(fixture.cancels, [])
+                self.assertEqual(errors, ["Windows write fixture guard: tray popup timeout: " + reason])
+                self.assertEqual(len(fixture.shell_window_probes), shell_calls)
+                for sampled_at, prior_posts in fixture.shell_window_probes:
+                    self.assertGreaterEqual(sampled_at, 14.75)
+                    self.assertLess(sampled_at, 15.0)
+                    self.assertEqual(prior_posts, 1)
+        self.assertEqual(terminal_locations.keys(), expected_classes)
+        self.assertEqual({len(values) for values in terminal_locations.values()}, {1})
+        self.assertEqual(len(set().union(*terminal_locations.values())), len(expected_classes))
 
 
 class TrayReadinessTest(unittest.TestCase):
@@ -412,56 +455,86 @@ class TrayReadinessTest(unittest.TestCase):
         self.assertEqual(fixture.cancels, [])
 
     def test_hung_shell_probe_cannot_block_post_or_timeout_report(self):
-        fixture = TrayFixture()
-        fixture.on_post = lambda: False
-        entered, finished, release = threading.Event(), threading.Event(), threading.Event()
+        for hung_api in ("rect", "shell_window"):
+            with self.subTest(hung_api=hung_api):
+                fixture = TrayFixture()
+                fixture.on_post = lambda: False
+                entered, finished, release = threading.Event(), threading.Event(), threading.Event()
 
-        def hang():
-            entered.set()
-            try:
-                release.wait(timeout=3)
-                return 0
-            finally:
-                finished.set()
+                def hang():
+                    entered.set()
+                    try:
+                        release.wait(timeout=3)
+                        return 0
+                    finally:
+                        finished.set()
 
-        fixture.rect = hang
-        try:
-            with patch.object(tray, "time", fixture):
-                with self.assertRaisesRegex(RuntimeError, "diagnostic unknown"):
-                    fixture.controller.tray("Открыть")
-            self.assertTrue(entered.wait(timeout=2), "the synthetic diagnostic did not run")
-            self.assertFalse(finished.is_set(), "the controller waited for the hung diagnostic")
-            self.assertEqual(fixture.probes.count("rect"), 1)
-            self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
-            self.assertAlmostEqual(fixture.now, 15.0)
-        finally:
-            release.set()
-            if "rect" in fixture.probes:
-                self.assertTrue(finished.wait(timeout=2), "the synthetic diagnostic failed to stop")
+                start_thread = threading.Thread.start
+
+                def start_probe(thread):
+                    healthy_preflight = hung_api == "shell_window" and not fixture.posts
+                    start_thread(thread)
+                    # Freeze fixture time until the preflight reply is queued,
+                    # or until the worker enters the call that must hang.
+                    if healthy_preflight:
+                        thread.join(timeout=2)
+                        self.assertFalse(thread.is_alive(), "the synthetic preflight failed to finish")
+                    else:
+                        self.assertTrue(entered.wait(timeout=2), "the synthetic diagnostic did not run")
+
+                fixture.rect = lambda: -2147467259 if fixture.posts else 0
+                setattr(fixture, hung_api, hang)
+                try:
+                    with (patch.object(tray, "time", fixture),
+                          patch.object(threading.Thread, "start", start_probe)):
+                        with self.assertRaisesRegex(RuntimeError, "diagnostic unknown"):
+                            fixture.controller.tray("Открыть")
+                    self.assertTrue(entered.is_set(), "the synthetic diagnostic did not run")
+                    self.assertFalse(finished.is_set(), "the controller waited for the hung diagnostic")
+                    self.assertEqual(fixture.probes.count("rect"), 1 if hung_api == "rect" else 2)
+                    self.assertEqual(len(fixture.shell_window_probes), int(hung_api == "shell_window"))
+                    self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+                    self.assertEqual(fixture.cancels, [])
+                    self.assertAlmostEqual(fixture.now, 15.0)
+                finally:
+                    release.set()
+                    if entered.is_set():
+                        self.assertTrue(finished.wait(timeout=2), "the synthetic diagnostic failed to stop")
 
     def test_completed_preflight_probe_does_not_supply_stale_timeout_evidence(self):
         fixture = TrayFixture()
         fixture.on_post = lambda: False
-        fixture.rect = lambda: 0 if fixture.now < 10 else -2147467259
         delayed = []
+        measurements = []
 
-        class LateProbeThread(InlineProbeThread):
-            def start(self):
+        def rect():
+            hr = -2147467259 if fixture.posts else 1
+            measurements.append((bool(fixture.posts), hr))
+            return hr
+
+        class LateProbeQueue(Queue):
+            def put(self, item, block=True, timeout=None):
                 if fixture.now == 0:
-                    delayed.append(self.target)
+                    delayed.append((self, item))
                 else:
-                    super().start()
+                    super().put(item, block, timeout)
 
         def sleep(seconds):
             fixture.now += seconds
             if fixture.now >= 2 and delayed:
-                delayed.pop()()
+                queue, item = delayed.pop()
+                queue.put_nowait(item)
 
-        with (patch.object(tray, "time", fixture), patch.object(fixture, "sleep", sleep),
-              patch.object(threading, "Thread", LateProbeThread)):
-            with self.assertRaisesRegex(RuntimeError, r"timeout: shell icon rect unavailable"):
+        fixture.rect = rect
+        with (patch.object(tray, "time", fixture), patch.object(tray, "Queue", LateProbeQueue),
+              patch.object(fixture, "sleep", sleep), patch.object(threading, "Thread", InlineProbeThread)):
+            with self.assertRaisesRegex(RuntimeError, r"timeout: shell icon rect E_FAIL; shell window not observed\Z"):
                 fixture.controller.tray("Открыть")
+        self.assertEqual(measurements, [(False, 1), (True, -2147467259)])
+        self.assertEqual(delayed, [])
         self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+        self.assertEqual(fixture.cancels, [])
+        self.assertEqual(len(fixture.shell_window_probes), 1)
 
     def test_incomplete_thread_enumeration_after_cancel_does_not_prove_dismissal(self):
         for failure in ("failed", "empty", "unknown_owner", "unknown_class", "lookup_raised"):
@@ -534,10 +607,32 @@ class TrayReadinessTest(unittest.TestCase):
 
         with (patch.object(tray, "time", fixture), patch.object(tray, "Queue", DelayedReplyQueue),
               patch.object(threading, "Thread", InlineProbeThread)):
-            with self.assertRaisesRegex(RuntimeError, r"timeout: diagnostic unknown|timeout: shell icon rect unavailable"):
+            with self.assertRaisesRegex(RuntimeError, r"timeout: diagnostic unknown\Z"):
                 fixture.controller.tray("Открыть")
         self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
         self.assertEqual(fixture.cancels, [])
+        self.assertEqual(fixture.shell_window_probes, [])
+
+        # A fresh reply that becomes visible after the budget is also not
+        # evidence, even if the wait itself returns a result instead of Empty.
+        fixture = TrayFixture()
+        fixture.on_post = lambda: False
+        fixture.rect = lambda: 1 if fixture.posts else 0
+
+        class OverdueReplyQueue(Queue):
+            def get(self, block=True, timeout=None):
+                result = super().get(block, timeout)
+                if block and fixture.posts:
+                    fixture.now = 15.01
+                return result
+
+        with (patch.object(tray, "time", fixture), patch.object(tray, "Queue", OverdueReplyQueue),
+              patch.object(threading, "Thread", InlineProbeThread)):
+            with self.assertRaisesRegex(RuntimeError, r"timeout: diagnostic unknown\Z"):
+                fixture.controller.tray("Открыть")
+        self.assertEqual([post[1:] for post in fixture.posts], [(601, 6002, 0, 0x0204)])
+        self.assertEqual(fixture.cancels, [])
+        self.assertEqual(fixture.shell_window_probes, [])
 
     def test_popup_first_observed_after_deadline_is_not_acted_on(self):
         for slow_step in ("wake", "enumerate"):
