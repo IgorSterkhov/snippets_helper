@@ -311,7 +311,9 @@ jobs:
             } else {
               foreach ($knownDetail in @(
                 'file-path-type', 'file-link-count', 'file-size', 'directory-preflight',
-                'directory-ancestors', 'directory-create', 'directory-verify', 'directory-proof'
+                'directory-path', 'directory-volume', 'directory-cim', 'directory-attributes',
+                'directory-acl-read', 'directory-owner', 'directory-dacl-ace', 'directory-unsafe-grant',
+                'directory-create', 'directory-verify', 'directory-proof'
               )) {
                 if ($lines.Contains("KH_WSL_PAIR_DETAIL $knownDetail")) {
                   Write-Output "::error::WSL pair detail: $knownDetail."
@@ -340,8 +342,8 @@ jobs:
         with:
           name: wsl2-mcp-qa-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/wsl2-fixture-pair/keyboard-helper-mcp.exe
-            ${{ runner.temp }}/wsl2-fixture-pair/mcp-runtime-test.exe
+            ~/AppData/Local/Temp/wsl2-fixture-pair/keyboard-helper-mcp.exe
+            ~/AppData/Local/Temp/wsl2-fixture-pair/mcp-runtime-test.exe
           if-no-files-found: error
           retention-days: 1
       - name: Check installed helper across reinstall, trusted writes and conflict recovery in WebView2

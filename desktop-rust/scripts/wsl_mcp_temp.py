@@ -25,7 +25,14 @@ class DirectoryError(WorkspaceError):
 
 DIRECTORY_FAILURES = {
     b"KH_WSL_DIRECTORY_PREFLIGHT": "directory-preflight",
-    b"KH_WSL_DIRECTORY_ANCESTORS": "directory-ancestors",
+    b"KH_WSL_DIRECTORY_PATH": "directory-path",
+    b"KH_WSL_DIRECTORY_VOLUME": "directory-volume",
+    b"KH_WSL_DIRECTORY_CIM": "directory-cim",
+    b"KH_WSL_DIRECTORY_ATTRIBUTES": "directory-attributes",
+    b"KH_WSL_DIRECTORY_ACL_READ": "directory-acl-read",
+    b"KH_WSL_DIRECTORY_OWNER": "directory-owner",
+    b"KH_WSL_DIRECTORY_DACL_ACE": "directory-dacl-ace",
+    b"KH_WSL_DIRECTORY_UNSAFE_GRANT": "directory-unsafe-grant",
     b"KH_WSL_DIRECTORY_CREATE": "directory-create",
     b"KH_WSL_DIRECTORY_VERIFY": "directory-verify",
     b"KH_WSL_DIRECTORY_PROOF": "directory-proof",
@@ -53,8 +60,13 @@ def plain_directory(path: Path) -> bool:
 
 
 def windows_directory(parent: Path, name: str, challenge: str, *, wsl: bool) -> Path:
-    if not parent.is_absolute() or not plain_directory(parent):
-        raise WorkspaceError("QA parent must be an existing absolute directory without aliases")
+    if not parent.is_absolute():
+        raise DirectoryError("directory-path")
+    try:
+        if not plain_directory(parent):
+            raise DirectoryError("directory-attributes")
+    except OSError:
+        raise DirectoryError("directory-attributes") from None
     if (name, challenge) != (PAIR_DIR, "") and not (
         re.fullmatch(r"[a-f0-9]{32}", challenge) and name == f"kh-wsl-qa-{challenge}"
     ):
@@ -87,9 +99,10 @@ def windows_directory(parent: Path, name: str, challenge: str, *, wsl: bool) -> 
                              "-EncodedCommand", encoded], cwd="/tmp" if wsl else executable.parent,
                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
                             check=False)
-    if result.returncode != 0:
-        # A failed child can supply only an exact fixed stage, never its output.
-        marker = result.stdout.removesuffix(b"\n").removesuffix(b"\r")
+    if result.returncode != 0 and result.stdout.endswith(b"\n"):
+        # A failed child can supply only a complete exact fixed record, never
+        # its output, and only from stdout.
+        marker = result.stdout[:-1].removesuffix(b"\r")
         if marker in DIRECTORY_FAILURES:
             raise DirectoryError(DIRECTORY_FAILURES[marker])
     if (result.returncode != 0 or result.stdout.strip() != b"KH_WSL_PRIVATE_DIRECTORY_READY"

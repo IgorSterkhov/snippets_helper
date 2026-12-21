@@ -1,11 +1,12 @@
 """Linux contract tests without Windows processes, a desktop install, or a Codex account."""
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -14,7 +15,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import check_wsl_fixture_pair as pair
@@ -22,6 +23,7 @@ import mcp_codex_smoke
 import wsl_mcp_artifact_smoke as driver
 import wsl_mcp_temp
 from wsl_mcp_temp import Workspace
+from windows_mcp_write_profile import exact_path
 
 
 HELPER = "keyboard-helper-mcp.exe"
@@ -489,11 +491,17 @@ class PairDiagnosticsTests(unittest.TestCase):
     hostile = "private-path\n::error::unapproved diagnostic\nsecret=synthetic"
     fail_marker = "FAIL: could not verify the staged WSL2 read and trusted-write fixtures."
     blocked_marker = "BLOCKED: staged WSL2 fixture isolation could not be established."
+    raw_runner = r"D:\a\_temp"
+    raw_profile = r"C:\Users\qa-user"
+    raw_local = r"C:\Users\qa-user\AppData\Local"
+    raw_temp = r"C:\Users\qa-user\AppData\Local\Temp"
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
+        self.profile_temp = self.root / "profile/AppData/Local/Temp"
+        self.profile_temp.mkdir(parents=True)
         self.bridge, self.runtime = [self.root / name for name in (HELPER, RUNTIME)]
         self.codex = (self.root / "desktop-qa-codex/node_modules/@openai/codex/vendor/"
                       "x86_64-pc-windows-msvc/bin/codex.exe")
@@ -501,7 +509,7 @@ class PairDiagnosticsTests(unittest.TestCase):
         self.bridge.write_bytes(b"synthetic bridge")
         self.runtime.write_bytes(b"synthetic runtime")
         self.codex.write_bytes(b"abc")
-        self.stage = self.root / wsl_mcp_temp.PAIR_DIR
+        self.stage = self.profile_temp / wsl_mcp_temp.PAIR_DIR
         self.workspace = None
 
     def provision(self, parent, name, challenge, *, wsl):
@@ -514,9 +522,30 @@ class PairDiagnosticsTests(unittest.TestCase):
         return path
 
     def run_controller(self, *, probes=None, provision=None, broken_diagnostic=False, stat_overrides=None,
-                       published_codex=False):
-        fake_os = SimpleNamespace(name="nt", environ={"RUNNER_ENVIRONMENT": "github-hosted",
-                                                      "RUNNER_TEMP": str(self.root)})
+                       published_codex=False, env=None, known_local=None, known_profile=None):
+        variables = {"RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_ACTIONS": "true",
+                     "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/qa/windows-desktop-smoke",
+                     "RUNNER_TEMP": self.raw_runner, "USERPROFILE": self.raw_profile, "LOCALAPPDATA": self.raw_local,
+                     "TEMP": str(self.root), "TMP": str(self.root)}
+        for key, value in (env or {}).items():
+            if value is None:
+                del variables[key]
+            else:
+                variables[key] = value
+        fake_os = SimpleNamespace(name="nt", environ=variables, path=os.path, fstat=os.fstat)
+
+        def known_folder(code):
+            if code == 28 and isinstance(known_local, Exception):
+                raise known_local
+            return {28: self.raw_local if known_local is None else known_local,
+                    40: self.raw_profile if known_profile is None else known_profile}[code]
+
+        def windows_exact_path(raw, *, directory):
+            # Map only known fixture names to scratch paths, then run real
+            # lstat/resolve checks. Neither Win32 nor a local profile is used.
+            paths = {self.raw_runner: self.root, self.raw_temp: self.profile_temp}
+            return exact_path(paths[str(raw)], directory=directory)
+
         lstat = Path.lstat
 
         def windows_executable_stat(path, *args, **kwargs):
@@ -541,6 +570,8 @@ class PairDiagnosticsTests(unittest.TestCase):
         codex_pin = nullcontext() if published_codex else patch.multiple(
             pair, CODEX_SIZE=3, CODEX_SHA256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         with (patch.object(pair, "os", fake_os),
+              patch.object(pair, "known_folder", side_effect=known_folder),
+              patch.object(pair, "exact_path", side_effect=windows_exact_path),
               codex_pin,
               patch.object(sys, "argv", ["controller", str(self.bridge), str(self.runtime)]),
               patch.object(Path, "lstat", windows_executable_stat),
@@ -579,14 +610,6 @@ class PairDiagnosticsTests(unittest.TestCase):
         self.assertFalse(self.stage.exists())
 
     def test_pinned_codex_is_not_an_upload_candidate(self):
-        # Model only the official client's size and hash, not a 397 MiB test file.
-        published_digest = "3f42b12274b353ecb3ec555e6c8d0a43f6c6cb29c3a546179bc12dee4855deb6"
-
-        def file_digest(source, algorithm):
-            self.assertEqual((Path(source.name), source.mode, algorithm), (self.codex, "rb", "sha256"))
-            self.assertFalse(self.stage.exists())
-            return SimpleNamespace(hexdigest=lambda: published_digest)
-
         used_clients = []
 
         def probe(_command, _root, checks, **_):
@@ -594,15 +617,14 @@ class PairDiagnosticsTests(unittest.TestCase):
                 checks(RECORD, "synthetic")
 
         def check_client(codex, bridge, *_args, **_):
-            used_clients.append((codex, bridge))
+            used_clients.append((codex, bridge, codex.read_bytes()))
 
-        with (patch.object(hashlib, "file_digest", side_effect=file_digest) as hashed,
-              patch.object(pair, "check_codex_fixture", side_effect=check_client)):
-            self.assertEqual(self.run_controller(probes=probe, published_codex=True,
-                                                 stat_overrides={self.codex: {"st_size": 416_707_888}}), (
+        with patch.object(pair, "check_codex_fixture", side_effect=check_client):
+            self.assertEqual(self.run_controller(probes=probe), (
                 0, "PASS: staged read and trusted-write fixtures verified before upload.\n", []))
-        hashed.assert_called_once()
-        self.assertEqual(used_clients, [(self.codex, self.stage / HELPER)] * 2)
+        self.assertEqual(used_clients, [(self.workspace / "codex.exe", self.stage / HELPER, b"abc")] * 2)
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.codex.read_bytes(), b"abc")
         self.assertEqual({child.name for child in self.stage.iterdir()}, {HELPER, RUNTIME})
         self.assertEqual((self.stage / HELPER).read_bytes(), b"synthetic bridge")
         self.assertEqual((self.stage / RUNTIME).read_bytes(), b"synthetic runtime")
@@ -611,12 +633,121 @@ class PairDiagnosticsTests(unittest.TestCase):
         self.codex.write_bytes(b"abd")
         rejected = (1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker])
         self.assertEqual(self.run_controller(), rejected)
-        self.assertEqual(self.run_controller(published_codex=True,
-                                             stat_overrides={self.codex: {"st_size": 416_707_888}}), rejected)
         self.assertFalse(self.stage.exists())
 
+    def test_published_length_metadata_does_not_authorize_a_tiny_source(self):
+        self.assertEqual(self.run_controller(published_codex=True,
+                                             stat_overrides={self.codex: {"st_size": 416_707_888}}), (
+            1, "", ["KH_WSL_PAIR_PHASE source-codex", "KH_WSL_PAIR_DETAIL file-size", self.fail_marker]))
+        self.assertFalse(self.stage.exists())
+
+    def test_codex_source_changed_after_preflight_never_reaches_a_probe(self):
+        def provision(parent, name, challenge, **kwargs):
+            if not challenge:
+                # Replace the name with an identical stream and distinct identity.
+                self.codex.rename(self.codex.with_name("original.exe"))
+                self.codex.write_bytes(b"abc")
+            return self.provision(parent, name, challenge, **kwargs)
+
+        probes = Mock()
+        self.assertEqual(self.run_controller(probes=probes, provision=provision), (
+            1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker]))
+        probes.assert_not_called()
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.codex.read_bytes(), b"abc")
+
+    def test_codex_opened_source_must_match_the_inspected_file_identity(self):
+        real_open = Path.open
+        unrelated = self.root / "other.exe"
+        unrelated.write_bytes(b"abc")
+
+        def open_image(path, *args, **kwargs):
+            return real_open(unrelated if path == self.codex else path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_image):
+            self.assertEqual(self.run_controller(), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker]))
+        self.assertFalse(self.stage.exists())
+
+    def test_codex_delivery_rejects_long_stream_despite_matching_metadata(self):
+        real_open = Path.open
+        opens = []
+        read_sizes = []
+
+        @contextmanager
+        def long_stream(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as handle, io.BytesIO(b"abc" + b"x" * 100) as data:
+                def read(size):
+                    read_sizes.append(size)
+                    return data.read(size)
+
+                yield SimpleNamespace(fileno=handle.fileno, read=read)
+
+        def open_image(path, *args, **kwargs):
+            if path == self.codex and args and args[0] == "rb":
+                if opens:
+                    return long_stream(path, *args, **kwargs)
+                opens.append(path)
+            return real_open(path, *args, **kwargs)
+
+        probes = Mock()
+        with patch.object(Path, "open", open_image):
+            self.assertEqual(self.run_controller(probes=probes), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", "KH_WSL_PAIR_DETAIL file-size", self.fail_marker]))
+        probes.assert_not_called()
+        self.assertEqual(read_sizes, [3, 1])
+        self.assertFalse(self.workspace.exists())
+
+    def test_client_copy_bytes_are_rechecked_after_closing_the_writer(self):
+        real_open = Path.open
+
+        @contextmanager
+        def corrupt_delivery(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as handle:
+                yield handle
+                handle.seek(0)
+                handle.write(b"x")
+
+        def open_image(path, *args, **kwargs):
+            if path.name == "codex.exe" and args and args[0] == "xb":
+                return corrupt_delivery(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        probes = Mock()
+        with patch.object(Path, "open", open_image):
+            self.assertEqual(self.run_controller(probes=probes), (
+                1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker]))
+        probes.assert_not_called()
+        self.assertFalse(self.workspace.exists())
+
+    def test_replaced_codex_copy_is_not_launched_or_deleted(self):
+        exercise = Mock()
+        copy = None
+
+        def probe(_command, root, checks, **_):
+            nonlocal copy
+            if checks is not None:
+                copy = root / "codex.exe"
+                if copy.is_file():
+                    copy.rename(copy.with_name("original.exe"))
+                copy.write_bytes(b"other")
+                checks(RECORD, "synthetic")
+
+        with patch.object(pair, "check_codex_fixture", exercise):
+            self.assertEqual(self.run_controller(probes=probe), (
+                1, "", ["KH_WSL_PAIR_PHASE read-check", "KH_WSL_PAIR_PHASE workspace-cleanup", self.blocked_marker]))
+        exercise.assert_not_called()
+        self.assertEqual(copy.read_bytes(), b"other")
+
     def test_codex_digest_read_failure_is_reported_without_file_data(self):
-        with patch.object(hashlib, "file_digest", side_effect=OSError(self.hostile)):
+        real_open = Path.open
+
+        def open_image(path, *args, **kwargs):
+            if path == self.codex:
+                raise OSError(self.hostile)
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_image):
             self.assertEqual(self.run_controller(), (
                 1, "", ["KH_WSL_PAIR_PHASE source-codex", self.fail_marker]))
         self.assertFalse(self.stage.exists())
@@ -624,7 +755,7 @@ class PairDiagnosticsTests(unittest.TestCase):
     def test_codex_symlink_and_hard_link_are_rejected_before_hashing(self):
         alias = self.root / "alias.exe"
         os.link(self.codex, alias)
-        with patch.object(hashlib, "file_digest") as hashed:
+        with patch.object(pair, "check_codex_stream") as hashed:
             self.assertEqual(self.run_controller(), (
                 1, "", ["KH_WSL_PAIR_PHASE source-codex", "KH_WSL_PAIR_DETAIL file-link-count", self.fail_marker]))
             self.codex.unlink()
@@ -666,12 +797,28 @@ class PairDiagnosticsTests(unittest.TestCase):
         real_provision = wsl_mcp_temp.windows_directory
         (self.root / "mock-powershell").touch()
         for setup, target, detail in (
-            (b"KH_WSL_DIRECTORY_ANCESTORS\r\n", "pair-protect", "directory-ancestors"),
+            (b"KH_WSL_DIRECTORY_PREFLIGHT\r\n", "pair-protect", "directory-preflight"),
+            (b"KH_WSL_DIRECTORY_PATH\n", "pair-protect", "directory-path"),
+            (b"KH_WSL_DIRECTORY_VOLUME\r\n", "pair-protect", "directory-volume"),
+            (b"KH_WSL_DIRECTORY_CIM\r\n", "pair-protect", "directory-cim"),
+            (b"KH_WSL_DIRECTORY_ATTRIBUTES\r\n", "pair-protect", "directory-attributes"),
+            (b"KH_WSL_DIRECTORY_ACL_READ\r\n", "pair-protect", "directory-acl-read"),
+            (b"KH_WSL_DIRECTORY_OWNER\r\n", "pair-protect", "directory-owner"),
+            (b"KH_WSL_DIRECTORY_DACL_ACE\r\n", "pair-protect", "directory-dacl-ace"),
+            (b"KH_WSL_DIRECTORY_UNSAFE_GRANT\r\n", "pair-protect", "directory-unsafe-grant"),
             (b"KH_WSL_DIRECTORY_CREATE\r\n", "workspace-protect", "directory-create"),
+            (b"KH_WSL_DIRECTORY_VERIFY\r\n", "workspace-protect", "directory-verify"),
+            (b"KH_WSL_DIRECTORY_PROOF\r\n", "workspace-protect", "directory-proof"),
+            (b"KH_WSL_DIRECTORY_OWNER", "pair-protect", None),
+            (b"KH_WSL_DIRECTORY_OWNER\r", "pair-protect", None),
+            (b"KH_WSL_DIRECTORY_OWNER\n\n", "pair-protect", None),
+            (b"KH_WSL_DIRECTORY_owner\r\n", "pair-protect", None),
+            (b"KH_WSL_DIRECTORY_ANCESTORS\r\n", "pair-protect", None),
+            (b" KH_WSL_DIRECTORY_OWNER\r\n", "pair-protect", None),
             (b"KH_WSL_DIRECTORY_CREATE\r\nextra", "workspace-protect", None),
             (self.hostile.encode(), "workspace-protect", None),
         ):
-            with self.subTest(target=target, recognized=setup.endswith(b"\r\n")):
+            with self.subTest(target=target, marker=setup):
                 def provision(parent, name, challenge, **kwargs):
                     if challenge or target == "pair-protect":
                         return real_provision(parent, name, challenge, **kwargs)
@@ -686,6 +833,113 @@ class PairDiagnosticsTests(unittest.TestCase):
                         1, "", [f"KH_WSL_PAIR_PHASE {target}", *details, self.blocked_marker]))
                 if target == "workspace-protect":
                     self.remove_staged_pair()
+
+    def test_requires_hosted_windows_actions_push_and_exact_ref_before_provisioning(self):
+        for settings in ({"RUNNER_ENVIRONMENT": "self-hosted"}, {"GITHUB_ACTIONS": "True"},
+                         {"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_EVENT_NAME": None},
+                         {"GITHUB_REF": "refs/heads/main"}, {"GITHUB_ACTIONS": None}):
+            with self.subTest(settings=settings):
+                provision = Mock(side_effect=RuntimeError(self.hostile))
+                self.assertEqual(self.run_controller(env=settings, provision=provision), (
+                    1, "", ["KH_WSL_PAIR_PHASE runner", self.fail_marker]))
+                provision.assert_not_called()
+                self.assertEqual(list(self.profile_temp.iterdir()), [])
+                self.assertFalse(self.stage.exists())
+
+    def test_rejects_unproven_profile_paths_without_creation_or_fallback(self):
+        for settings, known, profile in (
+            ({"LOCALAPPDATA": None}, None, None),
+            ({"LOCALAPPDATA": ""}, None, None),
+            ({"USERPROFILE": None}, None, None),
+            ({"LOCALAPPDATA": r"C:\Other\AppData\Local"}, None, None),
+            ({"USERPROFILE": r"C:\Other"}, None, None),
+            ({"LOCALAPPDATA": self.raw_local + "\\"}, None, None),
+            ({"LOCALAPPDATA": self.raw_local.replace("\\", "/")}, None, None),
+            ({"USERPROFILE": self.raw_profile + "\\."}, None, None),
+            ({"USERPROFILE": self.raw_profile + "\\..\\qa-user"}, None, None),
+            ({"USERPROFILE": self.raw_profile.replace("Users", "Users\\")}, None, None),
+            ({}, "", None),
+            ({}, PermissionError(self.hostile), None),
+            ({}, None, r"C:\Other"),
+            # Agreement between environment and Known Folder alone is not
+            # sufficient when both provide a malformed or redirected name.
+            *[({"USERPROFILE": value, "LOCALAPPDATA": value + r"\AppData\Local"},
+               value + r"\AppData\Local", value)
+              for value in (r"\\server\share\qa", r"\\?\C:\Users\qa", r"C:qa", r"C:\Users\NUL",
+                            r"C:\Users\qa:stream", r"C:\Users\qa.", "C:\\Users\\qa ",
+                            "C:\\Users\\qa\x00", "C:\\Users\\qa\n")],
+        ):
+            with self.subTest(settings=settings, known=known, profile=profile):
+                provision = Mock(side_effect=RuntimeError(self.hostile))
+                self.assertEqual(self.run_controller(env=settings, known_local=known, known_profile=profile,
+                                                     provision=provision), (
+                    1, "", ["KH_WSL_PAIR_PHASE pair-protect", "KH_WSL_PAIR_DETAIL directory-path",
+                            self.blocked_marker]))
+                provision.assert_not_called()
+                self.assertEqual(list(self.profile_temp.iterdir()), [])
+                self.assertFalse((self.root / "wsl2-fixture-pair").exists())
+
+    def test_missing_temp_and_redirected_profile_do_not_provision(self):
+        self.profile_temp.rmdir()
+        provision = Mock(side_effect=RuntimeError(self.hostile))
+        expected = (1, "", ["KH_WSL_PAIR_PHASE pair-protect", "KH_WSL_PAIR_DETAIL directory-attributes",
+                            self.blocked_marker])
+        self.assertEqual(self.run_controller(provision=provision), expected)
+        self.assertFalse(self.profile_temp.exists())
+        self.assertFalse(self.stage.exists())
+        local = self.profile_temp.parent
+        target = self.root / "other-local"
+        local.rename(target)
+        (target / "Temp").mkdir()
+        local.symlink_to(target, target_is_directory=True)
+        self.assertEqual(self.run_controller(provision=provision), expected)
+        provision.assert_not_called()
+        self.assertEqual(list((target / "Temp").iterdir()), [])
+        self.assertFalse(self.stage.exists())
+
+    def test_pair_and_workspace_use_existing_profile_temp_not_pinned_client_parent(self):
+        observed = []
+
+        def probe(command, root, checks, **_):
+            self.assertEqual(command[0], str(self.stage / RUNTIME))
+            self.assertEqual(root.parent, self.profile_temp)
+            self.assertNotEqual(root, self.stage)
+            observed.append(root)
+
+        self.assertEqual(self.run_controller(probes=probe), (
+            0, "PASS: staged read and trusted-write fixtures verified before upload.\n", []))
+        self.assertEqual(observed, [self.workspace] * 6)
+        self.assertFalse(self.workspace.exists())
+        self.assertFalse((self.root / "wsl2-fixture-pair").exists())
+        self.assertEqual({entry.name for entry in self.profile_temp.iterdir()}, {"wsl2-fixture-pair"})
+        self.assertEqual({entry.name for entry in self.stage.iterdir()}, {HELPER, RUNTIME})
+
+    def test_workflow_allows_only_the_exact_profile_pair_and_known_diagnostics(self):
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/windows-desktop-qa.yml"
+        if not path.is_file():
+            self.skipTest("workflow is not present in the isolated scripts copy")
+        yaml = path.read_text(encoding="utf-8")
+        upload = re.search(
+            r"(?m)^      - name: Retain approved two-file WSL2 fixture for one day\n"
+            r"(.*?)(?=^      - name: )", yaml, flags=re.DOTALL,
+        )
+        self.assertIsNotNone(upload)
+        paths = re.search(r"(?m)^          path: \|\n((?:^            .*\n)+)", upload[1])
+        self.assertIsNotNone(paths)
+        self.assertEqual(paths[1].split(), [
+            "~/AppData/Local/Temp/wsl2-fixture-pair/keyboard-helper-mcp.exe",
+            "~/AppData/Local/Temp/wsl2-fixture-pair/mcp-runtime-test.exe",
+        ])
+        allowed = re.search(r"foreach \(\$knownDetail in @\((.*?)\)\)", yaml, flags=re.DOTALL)
+        self.assertIsNotNone(allowed)
+        workflow_details = re.findall(r"'([^']+)'", allowed[1])
+        directory_details = {
+            "directory-preflight", "directory-create", "directory-verify", "directory-proof",
+            "directory-path", "directory-volume", "directory-cim", "directory-attributes",
+            "directory-acl-read", "directory-owner", "directory-dacl-ace", "directory-unsafe-grant",
+        }
+        self.assertCountEqual(workflow_details, directory_details | {"file-path-type", "file-link-count", "file-size"})
+        self.assertCountEqual(wsl_mcp_temp.DIRECTORY_FAILURES.values(), directory_details)
 
     def remove_staged_pair(self):
         for name in (HELPER, RUNTIME):
