@@ -24,6 +24,7 @@ APP, HELPER = 'keyboard-helper-qa.exe', 'keyboard-helper-mcp.exe'
 DASHBOARD_READY_TITLE = 'Keyboard Helper QA'
 TRIPLE = 'x86_64-pc-windows-msvc'
 STAGE = 'windows-portable-qa-pair'
+WORK = 'windows-portable-qa-work'
 RECEIPT = 'windows-portable-qa-evidence'
 PREFIX = 'com.keyboard-helper.qa.'
 UUID4 = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
@@ -46,8 +47,11 @@ FAILURE_CODES = frozenset({
     'E_ARGS', 'E_BROWSER', 'E_BUILD_HELPER', 'E_BUILD_QA', 'E_BUILD_VOICE_FIXTURE',
     'E_DATABASE', 'E_EVIDENCE', 'E_HELPER', 'E_HOST', 'E_INTERNAL', 'E_OPT_IN',
     'E_PATH', 'E_PHASE', 'E_PREPARE_TOOL', 'E_PRODUCTION', 'E_PROFILE',
-    'E_PYTHON_TESTS', 'E_RUST_CASE', 'E_STAGE', 'E_STARTUP', 'E_WINDOWS',
+    'E_PYTHON_TESTS', 'E_RUST_CASE', 'E_STAGE', 'E_STARTUP', 'E_WINDOWS', 'E_WORK',
     'E_PAIR_IDENTICAL', 'E_PAIR_SIDECAR_MISMATCH', 'E_PAIR_APP_ALIAS', 'E_PAIR_HELPER_ALIAS',
+    'E_PAIR_AFTER_APP_MISSING_APP', 'E_PAIR_AFTER_APP_MISSING_HELPER',
+    'E_PAIR_AFTER_APP_EXTRA_FILE', 'E_PAIR_AFTER_APP_EXTRA_DIR',
+    'E_PAIR_AFTER_APP_EXTRA_LOG', 'E_PAIR_AFTER_APP_EXTRA_WEBVIEW',
     *(f'E_PAIR_{role}_{reason}' for role in ('APP', 'HELPER', 'SIDECAR') for reason in PAIR_FILE_CHECKS),
     *(f'E_PAIR_{phase}_{role}_{reason}' for phase in PAIR_PHASES
       for role in ('APP', 'HELPER') for reason in PAIR_FILE_CHECKS),
@@ -181,9 +185,35 @@ def sources(checkout):
     return (app, helper), original
 
 
+def after_app_name_error(stage, names):
+    # Diagnostic only. Do not follow, read, remove or disclose unexpected entries.
+    if APP not in names:
+        return 'E_PAIR_AFTER_APP_MISSING_APP'
+    if HELPER not in names:
+        return 'E_PAIR_AFTER_APP_MISSING_HELPER'
+    if len(names) == 3:
+        name, = names - {APP, HELPER}
+        try:
+            info = (stage / name).lstat()
+        except OSError:
+            return 'E_PAIR_AFTER_APP_NAMES'
+        reject_redirect(info, 'E_PAIR_AFTER_APP_NAMES')
+        if stat.S_ISDIR(info.st_mode):
+            if name.casefold() == (APP + '.WebView2').casefold():
+                return 'E_PAIR_AFTER_APP_EXTRA_WEBVIEW'
+            return 'E_PAIR_AFTER_APP_EXTRA_DIR'
+        if stat.S_ISREG(info.st_mode):
+            if name.casefold() == 'debug.log':
+                return 'E_PAIR_AFTER_APP_EXTRA_LOG'
+            return 'E_PAIR_AFTER_APP_EXTRA_FILE'
+    return 'E_PAIR_AFTER_APP_NAMES'
+
+
 def checked_pair(stage, original, phase):
     checked_path(stage, 'E_STAGE', directory=True)
-    require({path.name for path in stage.iterdir()} == {APP, HELPER}, f'E_PAIR_{phase}_NAMES')
+    names = {path.name for path in stage.iterdir()}
+    if names != {APP, HELPER}:
+        raise Refused(after_app_name_error(stage, names) if phase == 'AFTER_APP' else f'E_PAIR_{phase}_NAMES')
     current = digest(stage / APP, f'{phase}_APP'), digest(stage / HELPER, f'{phase}_HELPER')
     require(current == original, f'E_PAIR_{phase}_HASH')
 
@@ -439,6 +469,8 @@ def execute(env, platform, checkout, factory):
 
     require(not clean_profiles(roaming, local), 'E_PROFILE')
     require(absent(stage) and absent(receipt), 'E_STAGE')
+    work = runner / WORK
+    require(absent(work), 'E_WORK')
     stage.mkdir(exist_ok=False)
     checked_path(stage, 'E_STAGE', directory=True)
     for source, name in zip(paths, (APP, HELPER)):
@@ -449,7 +481,18 @@ def execute(env, platform, checkout, factory):
     require(windows.helper_usage(stage / HELPER, child_env) == (1, b'', USAGE), 'E_HELPER')
     checked_pair(stage, original, 'AFTER_HELPER')
     require(not clean_profiles(roaming, local), 'E_PROFILE')
-    child = windows.spawn(stage / APP, child_env)
+    # Relative runtime output must not land beside the two files for upload.
+    # Launch the tested EXE itself; never clean up or filter the staged pair.
+    scratch = work / 'temp'
+    try:
+        for directory in (work, scratch):
+            directory.mkdir(exist_ok=False)
+            checked_path(directory, 'E_WORK', directory=True)
+    except OSError:
+        raise Refused('E_WORK') from None
+    app_env = child_env | {'APPDATA': str(roaming), 'LOCALAPPDATA': str(local),
+                           'TMP': str(scratch), 'TEMP': str(scratch)}
+    child = windows.spawn(stage / APP, app_env, cwd=work)
     try:
         observed = observe(windows, child, roaming, local)
     finally:
@@ -532,9 +575,9 @@ class Windows:
             raise Refused('E_HELPER') from None
 
     @staticmethod
-    def spawn(path, env):
+    def spawn(path, env, *, cwd):
         try:
-            return subprocess.Popen([str(path)], cwd=path.parent, env=env, stdin=subprocess.DEVNULL,
+            return subprocess.Popen([str(path)], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             raise Refused('E_STARTUP') from None

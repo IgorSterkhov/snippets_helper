@@ -130,8 +130,9 @@ class PackagingTest(unittest.TestCase):
         self.touched.append('helper')
         return self.helper_result
 
-    def spawn(self, path, env):
-        self.check_launch(path, env, APP)
+    def spawn(self, path, env, *, cwd):
+        self.assertEqual(path, self.stage / APP)
+        self.assertEqual(cwd, self.temp / 'windows-portable-qa-work')
         self.touched.append('child')
         self.make_profile()
         return self.child
@@ -330,6 +331,105 @@ class PackagingTest(unittest.TestCase):
         with patch.object(self, 'helper_usage', side_effect=unexpected_file):
             self.rejects('E_PAIR_AFTER_HELPER_NAMES')
         self.assertNotIn('child', self.touched)
+
+    def test_relative_app_output_cannot_contaminate_the_upload_directory(self):
+        def started(args, *, cwd, env, **kwargs):
+            self.assertEqual(args, [str(self.stage / APP)])
+            (cwd / 'runtime.tmp').write_bytes(b'local only')
+            self.seed_db()
+            return self.child
+
+        with patch.object(self, 'spawn', self.smoke.Windows.spawn), \
+             patch.object(subprocess, 'Popen', side_effect=started):
+            try:
+                self.execute()
+            except self.smoke.Refused as error:
+                self.fail(f'relative output contaminated the tested pair: {error}')
+        self.assertEqual((self.temp / 'windows-portable-qa-work/runtime.tmp').read_bytes(), b'local only')
+        self.assertEqual({p.name for p in self.stage.iterdir()}, {APP, HELPER})
+        self.env['KH_PORTABLE_QA_PHASE'] = 'verify-upload'
+        self.execute()
+
+    def test_app_uses_checked_windows_roots_and_isolated_temp(self):
+        work = self.temp / 'windows-portable-qa-work'
+
+        def started(args, *, cwd, env, **kwargs):
+            self.assertEqual(env, {
+                'SystemRoot': str(self.system), 'WINDIR': str(self.system),
+                'USERPROFILE': str(self.profile_home), 'APPDATA': str(self.roaming),
+                'LOCALAPPDATA': str(self.local), 'TMP': str(work / 'temp'), 'TEMP': str(work / 'temp'),
+            })
+            self.assertEqual(cwd, work)
+            self.assertEqual(list((work / 'temp').iterdir()), [])
+            (Path(env['TMP']) / 'browser.tmp').touch()
+            self.seed_db()
+            return self.child
+
+        self.env.update(APPDATA='discard', TEMP=str(self.stage), TMP=str(self.stage))
+        with patch.object(self, 'spawn', self.smoke.Windows.spawn), \
+             patch.object(subprocess, 'Popen', side_effect=started):
+            self.execute()
+        self.assertTrue((work / 'temp/browser.tmp').is_file())
+        self.assertEqual({p.name for p in self.stage.iterdir()}, {APP, HELPER})
+
+    def test_existing_runtime_directory_blocks_both_executables(self):
+        work = self.temp / 'windows-portable-qa-work'
+        work.mkdir()
+        (work / 'keep').write_bytes(b'existing')
+        self.rejects('E_WORK')
+        self.assertEqual((work / 'keep').read_bytes(), b'existing')
+        self.assertFalse(self.stage.exists())
+        self.assertNotIn('helper', self.touched)
+
+    def test_runtime_directory_claimed_by_helper_blocks_app(self):
+        def claim_work(path, env):
+            (self.temp / 'windows-portable-qa-work').mkdir()
+            return self.helper_result
+        with patch.object(self, 'helper_usage', side_effect=claim_work):
+            self.rejects('E_WORK')
+        self.assertNotIn('child', self.touched)
+
+    def test_missing_exe_after_app_blocks_evidence_even_with_an_extra_entry(self):
+        def lose_helper():
+            self.seed_db()
+            (self.stage / HELPER).rename(self.stage / 'not-the-helper.exe')
+        self.make_profile = lose_helper
+        self.rejects('E_PAIR_AFTER_APP_MISSING_HELPER')
+        self.assertFalse((self.temp / 'windows-portable-qa-evidence').exists())
+
+    def test_extra_folder_beside_exes_after_app_is_never_filtered_or_removed(self):
+        def add_folder():
+            self.seed_db()
+            (self.stage / 'unexpected').mkdir()
+        self.make_profile = add_folder
+        self.rejects('E_PAIR_AFTER_APP_EXTRA_DIR')
+        self.assertTrue((self.stage / 'unexpected').is_dir())
+        self.assertFalse((self.temp / 'windows-portable-qa-evidence').exists())
+
+    def test_unexpected_app_output_has_only_fixed_diagnostics(self):
+        self.stage.mkdir()
+        (self.stage / HELPER).touch()
+        with self.subTest(name='missing app'), \
+             self.assertRaisesRegex(self.smoke.Refused, '^E_PAIR_AFTER_APP_MISSING_APP$'):
+            self.smoke.checked_pair(self.stage, (), 'AFTER_APP')
+        (self.stage / APP).touch()
+        for name, directory, code in (
+                ('private.txt', False, 'E_PAIR_AFTER_APP_EXTRA_FILE'),
+                ('debug.log', False, 'E_PAIR_AFTER_APP_EXTRA_LOG'),
+                ('keyboard-helper-qa.exe.WebView2', True, 'E_PAIR_AFTER_APP_EXTRA_WEBVIEW')):
+            with self.subTest(name=name):
+                extra = self.stage / name
+                if directory:
+                    extra.mkdir()
+                else:
+                    extra.touch()
+                with self.assertRaisesRegex(self.smoke.Refused, '^' + code + '$'):
+                    self.smoke.checked_pair(self.stage, (), 'AFTER_APP')
+                self.assertIn(code, self.smoke.FAILURE_CODES)
+                if directory:
+                    extra.rmdir()
+                else:
+                    extra.unlink()
 
     def test_changed_staged_bytes_after_app_launch_block_evidence(self):
         def change_pair():
@@ -641,6 +741,11 @@ class PackagingTest(unittest.TestCase):
         for error, expected in ((self.smoke.Refused('E_PYTHON_TESTS'), 'E_PYTHON_TESTS'),
                                 (self.smoke.Refused('E_PAIR_APP_ALIAS'), 'E_PAIR_APP_ALIAS'),
                                 (self.smoke.Refused('E_PAIR_AFTER_APP_HASH'), 'E_PAIR_AFTER_APP_HASH'),
+                                (self.smoke.Refused('E_WORK'), 'E_WORK'),
+                                (self.smoke.Refused('E_PAIR_AFTER_APP_MISSING_HELPER'), 'E_PAIR_AFTER_APP_MISSING_HELPER'),
+                                (self.smoke.Refused('E_PAIR_AFTER_APP_MISSING_APP'), 'E_PAIR_AFTER_APP_MISSING_APP'),
+                                (self.smoke.Refused('E_PAIR_AFTER_APP_EXTRA_DIR'), 'E_PAIR_AFTER_APP_EXTRA_DIR'),
+                                (self.smoke.Refused('E_PAIR_AFTER_APP_EXTRA_PRIVATE'), 'E_INTERNAL'),
                                 (self.smoke.Refused('E_PAIR_UPLOAD_HELPER_LINKS'), 'E_PAIR_UPLOAD_HELPER_LINKS'),
                                 (self.smoke.Refused('E_PAIR_APP_PRIVATE'), 'E_INTERNAL'),
                                 (self.smoke.Refused('E_HELPER\n::warning::private'), 'E_INTERNAL'),
