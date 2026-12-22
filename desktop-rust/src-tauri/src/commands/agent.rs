@@ -7,6 +7,7 @@ use crate::agent::{
 use crate::db::DbState;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use tauri::http::{Method, Response, StatusCode};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub(crate) const LABEL: &str = "mcp_settings";
@@ -35,6 +36,44 @@ pub(crate) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     }
 }
 
+pub(crate) fn embed_response(asset: Option<(&str, &[u8])>) -> Response<Vec<u8>> {
+    if let Some((mime, bytes)) = asset {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", mime)
+            .header("Content-Security-Policy", POLICY)
+            .header("Cache-Control", "no-store")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("X-Frame-Options", "DENY")
+            .header("Referrer-Policy", "no-referrer")
+            .body(bytes.to_vec())
+            .unwrap();
+    }
+    Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap()
+}
+
+pub(crate) fn register_settings_protocol(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder.register_uri_scheme_protocol("khmcp", |ctx, req| {
+        #[cfg(all(feature = "portable-qa", any(windows, test)))]
+        if ctx.app_handle().try_state::<crate::agent::qa_profile::Session>().is_some()
+            && !crate::portable_qa::fixed_scheme_origin(req.uri(), "khmcp")
+        {
+            return embed_response(None);
+        }
+        let response = if ctx.webview_label() == LABEL
+            && req.method() == Method::GET
+            && req.uri().query().is_none()
+        {
+            asset(req.uri().path())
+        } else {
+            None
+        };
+        embed_response(response)
+    })
+}
+
 /// Refuse these pages on the replaceable OTA origin, even from the package.
 pub(crate) fn reserved_asset(path: &str) -> bool {
     path == "mcp-settings.html" || path.starts_with("mcp-settings/")
@@ -60,20 +99,26 @@ fn require_mcp_settings(window: &WebviewWindow) -> Result<(), AgentError> {
 
 #[tauri::command]
 pub async fn open_mcp_settings(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
+    let qa_storage = qa_webview_data_directory(&app);
+    let portable_qa = qa_storage.is_some();
+    let document = if portable_qa { window.url().ok() } else { None };
+    if !can_open_settings(window.label(), document.as_ref(), portable_qa) {
         return Err("Open MCP from the main Settings window".into());
     }
+    let window_error = |error: tauri::Error| {
+        if portable_qa { "Could not open the QA settings window".into() } else { error.to_string() }
+    };
     let runtime = app.state::<Runtime>();
     let _opening = runtime.lock_review_window_open().await;
     if let Some(window) = app.get_webview_window(LABEL) {
-        window.show().map_err(|e| e.to_string())?;
-        window.unminimize().map_err(|e| e.to_string())?;
-        return window.set_focus().map_err(|e| e.to_string());
+        window.show().map_err(window_error)?;
+        window.unminimize().map_err(window_error)?;
+        return window.set_focus().map_err(window_error);
     }
     let url = URI.parse().map_err(|_| "Invalid MCP settings document")?;
     let epoch = runtime.begin_write_review();
-    let built = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::CustomProtocol(url))
-        .title("Local MCP · Keyboard Helper")
+    let mut builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::CustomProtocol(url))
+        .title(if portable_qa { "Local MCP · Keyboard Helper QA" } else { "Local MCP · Keyboard Helper" })
         .inner_size(760.0, 600.0)
         .min_inner_size(430.0, 380.0)
         .incognito(true)
@@ -81,13 +126,15 @@ pub async fn open_mcp_settings(app: AppHandle, window: WebviewWindow) -> Result<
         .visible(false)
         .devtools(false)
         .on_navigation(|url| trusted_document(url) || url.as_str() == URI)
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-        .build();
-    let dedicated = match built {
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    if let Some(directory) = qa_storage {
+        builder = builder.data_directory(directory).disable_drag_drop_handler();
+    }
+    let dedicated = match builder.build() {
         Ok(dedicated) => dedicated,
         Err(e) => {
             runtime.retire_write_review(epoch);
-            return Err(e.to_string());
+            return Err(window_error(e));
         }
     };
     let owner = app.clone();
@@ -98,8 +145,32 @@ pub async fn open_mcp_settings(app: AppHandle, window: WebviewWindow) -> Result<
             }
         }
     });
-    dedicated.show().map_err(|e| e.to_string())?;
-    dedicated.set_focus().map_err(|e| e.to_string())
+    dedicated.show().map_err(window_error)?;
+    dedicated.set_focus().map_err(window_error)
+}
+
+fn can_open_settings(label: &str, document: Option<&tauri::Url>, portable_qa: bool) -> bool {
+    if !portable_qa {
+        return label == "main";
+    }
+    #[cfg(all(feature = "portable-qa", any(windows, test)))]
+    return document.is_some_and(|url| crate::portable_qa::is_dashboard(label, url));
+    #[cfg(not(all(feature = "portable-qa", any(windows, test))))]
+    {
+        let _ = document;
+        false
+    }
+}
+
+fn qa_webview_data_directory(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(all(feature = "portable-qa", any(windows, test)))]
+    return app.try_state::<crate::agent::qa_profile::Session>()
+        .map(|session| session.webview_dir().to_path_buf());
+    #[cfg(not(all(feature = "portable-qa", any(windows, test))))]
+    {
+        let _ = app;
+        None
+    }
 }
 
 pub(crate) fn restrict<R: tauri::Runtime>(
@@ -136,6 +207,8 @@ pub(crate) struct ConnectionView {
     language: &'static str,
     platform: &'static str,
     setup: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    portable_qa: bool,
 }
 
 impl ConnectionView {
@@ -155,11 +228,12 @@ pub async fn agent_get_settings(
     require_mcp_settings(&window)?;
     let computer = hostname::get().unwrap_or_default();
     let view = state.view(&computer.to_string_lossy()).await?;
+    let portable_qa = qa_webview_data_directory(window.app_handle()).is_some();
     let setup = view
         .status
         .endpoint
         .as_deref()
-        .and_then(|endpoint| setup_for(&std::env::current_exe().ok()?, endpoint));
+        .and_then(|endpoint| setup_for(&std::env::current_exe().ok()?, endpoint, portable_qa));
     ConnectionView {
         status: view.status,
         folders: view.folders,
@@ -167,6 +241,7 @@ pub async fn agent_get_settings(
         language: view.language,
         platform: std::env::consts::OS,
         setup,
+        portable_qa,
     }
     .into_wire()
 }
@@ -284,7 +359,7 @@ const BRIDGE: &str = "keyboard-helper-mcp";
 // Only the packaged sibling of the running app is eligible, never a PATH
 // lookup or a renderer-supplied command. Keep the original spelling (normally
 // ordinary Win32 rather than a verbatim path) after checking its identity.
-fn verified_bridge(app: &Path) -> Option<PathBuf> {
+pub(crate) fn verified_bridge(app: &Path) -> Option<PathBuf> {
     let parent = app.parent()?;
     if !app.is_absolute() {
         return None;
@@ -317,10 +392,11 @@ fn verified_bridge(app: &Path) -> Option<PathBuf> {
     Some(candidate)
 }
 
-fn setup_for(app: &Path, endpoint: &str) -> Option<String> {
+fn setup_for(app: &Path, endpoint: &str, portable_qa: bool) -> Option<String> {
     let command = verified_bridge(app)?;
+    let server = if portable_qa { "keyboard_helper_qa" } else { "keyboard_helper" };
     Some(format!(
-        "[mcp_servers.keyboard_helper]\ncommand = {}\nargs = [\"--endpoint\", {}]\nenv_vars = [\"KEYBOARD_HELPER_MCP_TOKEN\"]\n",
+        "[mcp_servers.{server}]\ncommand = {}\nargs = [\"--endpoint\", {}]\nenv_vars = [\"KEYBOARD_HELPER_MCP_TOKEN\"]\n",
         toml_string(command.to_str()?)?,
         toml_string(endpoint)?,
     ))
@@ -335,6 +411,26 @@ fn toml_string(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "portable-qa")]
+    #[test]
+    fn qa_open_settings_requires_dashboard_label_and_exact_origin_and_document() {
+        #[cfg(windows)]
+        let document = "http://khqa.localhost/index.html";
+        #[cfg(not(windows))]
+        let document = "khqa://localhost/index.html";
+        let url = document.parse().unwrap();
+        assert!(can_open_settings("main", None, false));
+        assert!(!can_open_settings("qa_dashboard", Some(&url), false));
+        assert!(can_open_settings("qa_dashboard", Some(&url), true));
+        assert!(!can_open_settings("main", Some(&url), true));
+        assert!(!can_open_settings("qa_dashboard", None, true));
+        for bad in [format!("{document}?x=1"), format!("{document}#x"),
+                    document.replace("index.html", "other.html"),
+                    "https://example.test/index.html".into()] {
+            assert!(!can_open_settings("qa_dashboard", Some(&bad.parse().unwrap()), true), "{bad}");
+        }
+    }
 
     #[test]
     fn settings_document_excludes_ota_frames_fragments_and_queries() {
@@ -369,19 +465,21 @@ mod tests {
         let app = dir.path().join("application");
         let bridge = dir.path().join(BRIDGE);
         std::fs::write(&app, b"test app").unwrap();
-        assert!(setup_for(&app, "local").is_none());
+        assert!(setup_for(&app, "local", false).is_none());
         std::fs::write(&bridge, b"test bridge").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert!(setup_for(&app, "local").is_none());
+            assert!(setup_for(&app, "local", false).is_none());
             std::fs::set_permissions(bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let config = setup_for(&app, "socket \"quotes\"\\slash\n🦀\u{7f}").unwrap();
+        let config = setup_for(&app, "socket \"quotes\"\\slash\n🦀\u{7f}", false).unwrap();
         assert!(config.starts_with("[mcp_servers.keyboard_helper]\ncommand = "));
         assert!(config.contains(r#"args = ["--endpoint", "socket \"quotes\"\\slash\n🦀\u007F"]"#));
         assert!(config.contains(r#"env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]"#));
-        assert!(setup_for(Path::new("application"), "local").is_none());
+        assert!(setup_for(Path::new("application"), "local", false).is_none());
+        let qa = setup_for(&app, "local", true).unwrap();
+        assert!(qa.starts_with("[mcp_servers.keyboard_helper_qa]\ncommand = "));
     }
 
     #[test]
@@ -410,6 +508,7 @@ mod tests {
             language: "ru",
             platform: "linux",
             setup: None,
+            portable_qa: false,
         }
         .into_wire()
         .unwrap();
@@ -417,6 +516,7 @@ mod tests {
         assert_eq!(view["language"], "ru");
         assert_eq!(view["status"]["has_credential"], false);
         assert!(view.get("token").is_none());
+        assert!(view.get("portable_qa").is_none());
         let fake = "0".repeat(64);
         assert!(scalar(fake.clone()) == fake);
     }

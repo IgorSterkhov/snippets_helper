@@ -2,6 +2,7 @@ import { createHistory } from './history.js';
 
 const MODULES = ['notes', 'tasks', 'snippets'];
 const SETUP_HEADER = '[mcp_servers.keyboard_helper]';
+const QA_SETUP_HEADER = '[mcp_servers.keyboard_helper_qa]';
 const TOKEN_ENV = 'KEYBOARD_HELPER_MCP_TOKEN';
 const SETUP_ENV_VARS = 'env_vars = ["KEYBOARD_HELPER_MCP_TOKEN"]';
 // Windows path and pipe are positional data, never part of this script.
@@ -102,6 +103,35 @@ const COPY = {
   },
 };
 
+const QA_COPY = {
+  en: {
+    title: 'Local MCP · QA',
+    intro: 'Connect an isolated Codex client to the sample data for this QA session. Every app launch creates a new session. Keep the app running in the tray while you test.',
+    writeEffects: 'QA edits stay in this session and do not sync. Undo cannot hide content a client has already seen.',
+    confirmRotate: 'The old key stops working immediately. Use the new key only for your isolated QA client.',
+    toml: 'Choose a new, empty CODEX_HOME directory for the isolated Windows QA client. Add this block to config.toml in that directory. Leave your regular Codex configuration unchanged.',
+    wslToml: 'Inside WSL2, choose a new, empty CODEX_HOME directory for the isolated QA client. Add this block to config.toml in that directory. Leave your regular Codex configuration unchanged.',
+    wslInterop: 'WSL2 needs Windows interop and access to the drive holding the QA helper. Keep WSLENV inside this MCP entry.',
+    wslEnv: 'In a private Bash session, pass the QA directory as CODEX_HOME and the new key as KEYBOARD_HELPER_MCP_TOKEN only to the separate QA process. Enter the key at a hidden prompt.',
+    windowsEnv: 'In a private PowerShell session, pass the QA directory as CODEX_HOME and the new key as KEYBOARD_HELPER_MCP_TOKEN only to the separate QA process. Enter the key at a hidden prompt.',
+    unavailableSetup: 'Could not verify the QA helper. Keep keyboard-helper-mcp.exe beside keyboard-helper-qa.exe.',
+    wslUnavailable: 'Could not prepare WSL2 setup. Use the matching QA helper on a Windows drive and the QA session’s local named pipe.',
+  },
+  ru: {
+    title: 'Локальный MCP · QA',
+    intro: 'Подключите отдельный тестовый Codex к учебным данным этой сессии. Каждый запуск приложения создаёт новую сессию. Во время проверки приложение может оставаться в трее.',
+    writeEffects: 'Правки остаются в этой QA-сессии и не синхронизируются. Отмена не скроет данные, которые клиент уже видел.',
+    confirmRotate: 'Старый ключ сразу перестанет работать. Используйте новый ключ только в отдельном тестовом клиенте.',
+    toml: 'Выберите новый пустой каталог CODEX_HOME для отдельного тестового клиента Windows. Добавьте блок в config.toml в этом каталоге. Рабочую конфигурацию Codex не меняйте.',
+    wslToml: 'Внутри WSL2 выберите новый пустой каталог CODEX_HOME для отдельного тестового клиента. Добавьте блок в config.toml в этом каталоге. Рабочую конфигурацию Codex не меняйте.',
+    wslInterop: 'В WSL2 должен быть доступен запуск программ Windows (interop) и диск с QA helper. Оставьте WSLENV только в этой записи MCP.',
+    wslEnv: 'В приватном сеансе Bash передайте каталог QA через CODEX_HOME и новый ключ через KEYBOARD_HELPER_MCP_TOKEN только отдельному тестовому процессу. Введите ключ в скрытом приглашении.',
+    windowsEnv: 'В приватном сеансе PowerShell передайте каталог QA через CODEX_HOME и новый ключ через KEYBOARD_HELPER_MCP_TOKEN только отдельному тестовому процессу. Введите ключ в скрытом приглашении.',
+    unavailableSetup: 'Не удалось проверить QA helper. Поместите keyboard-helper-mcp.exe рядом с keyboard-helper-qa.exe.',
+    wslUnavailable: 'Не удалось подготовить настройку WSL2. Нужен QA helper на диске Windows и локальный именованный канал этой QA-сессии.',
+  },
+};
+
 function node(tag, text, className) {
   const result = document.createElement(tag);
   if (text != null) result.textContent = text;
@@ -150,7 +180,7 @@ function selectedFolderKey(view) {
 }
 
 function sameConnection(before, fresh) {
-  return before.platform === fresh.platform && before.setup === fresh.setup &&
+  return before.platform === fresh.platform && before.portable_qa === fresh.portable_qa && before.setup === fresh.setup &&
     before.status.has_credential === fresh.status.has_credential &&
     before.status.trusted_writes_enabled === fresh.status.trusted_writes_enabled &&
     before.status.write_review === fresh.status.write_review &&
@@ -159,14 +189,15 @@ function sameConnection(before, fresh) {
     selectedFolderKey(before) === selectedFolderKey(fresh);
 }
 
-function wslSetup({ setup, status }) {
+function windowsSetupParts({ setup, status, portable_qa }) {
   const { enabled, has_credential, endpoint } = status;
   if (!enabled || !has_credential || typeof setup !== 'string' || typeof endpoint !== 'string' ||
       !/^\\\\\.\\pipe\\keyboard-helper-mcp-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(endpoint)) return null;
   // Only decode the quoted command in setup_for's exact native format.
   // Rebuild that format with the current pipe to reject unsupported fields.
+  const expectedHeader = portable_qa === true ? QA_SETUP_HEADER : SETUP_HEADER;
   const [header, command] = setup.split('\n', 2);
-  if (header !== SETUP_HEADER || !command?.startsWith('command = ')) return null;
+  if (header !== expectedHeader || !command?.startsWith('command = ')) return null;
   let helper;
   try {
     helper = JSON.parse(command.slice('command = '.length));
@@ -176,14 +207,20 @@ function wslSetup({ setup, status }) {
   if (typeof helper !== 'string' ||
       !/^[A-Za-z]:[\\/](?:[^<>:"/\\|?*\x00-\x1f\x7f]+[\\/])*keyboard-helper-mcp\.exe$/.test(helper)) return null;
   if (setup !== [
-    SETUP_HEADER,
+    header,
     `command = ${JSON.stringify(helper)}`,
     `args = ["--endpoint", ${JSON.stringify(endpoint)}]`,
     SETUP_ENV_VARS,
     '',
   ].join('\n')) return null;
+  return { header, helper, endpoint };
+}
+
+function wslSetup(parts) {
+  if (!parts) return null;
+  const { header, helper, endpoint } = parts;
   return [
-    SETUP_HEADER,
+    header,
     'command = "/bin/sh"',
     `args = ${JSON.stringify(['-c', WSL_LAUNCHER, 'keyboard-helper-mcp', helper, endpoint])}`,
     SETUP_ENV_VARS,
@@ -192,14 +229,30 @@ function wslSetup({ setup, status }) {
   ].join('\n');
 }
 
+export function setupPresentation(current, language, client) {
+  const windows = current.platform === 'windows';
+  const wsl = windows && client === 'wsl';
+  const portable = current.portable_qa === true;
+  const t = portable ? { ...COPY[language], ...QA_COPY[language] } : COPY[language];
+  const parts = wsl || portable ? windowsSetupParts(current) : null;
+  return {
+    config: wsl ? wslSetup(parts) : (portable && !parts ? null : current.setup),
+    toml: wsl ? t.wslToml : t.toml,
+    env: wsl ? t.wslEnv : windows || portable ? t.windowsEnv : t.unixEnv,
+    prompt: wsl && !portable ? WSL_PROMPT : null,
+  };
+}
+
 export function renderAgentSettings(root, invoke) {
   let language = 'en', view = null, draft = null, busy = false, closed = false;
-  let client = 'native', historyOpen = false;
+  // This trusted window's identity outlives a failed connection read.
+  let client = 'native', historyOpen = false, portableQa = null;
   let token = '', revealed = false, error = '', generation = 0;
-  const i18n = () => COPY[language];
+  const i18n = () => portableQa === true ? { ...COPY[language], ...QA_COPY[language] } : COPY[language];
   const isWsl = current => current.platform === 'windows' && client === 'wsl';
-  const setupText = current => isWsl(current) ? wslSetup(current) : current.setup;
+  const setupText = current => setupPresentation(current, language, client).config;
   const history = createHistory(root, { invoke, language: () => language, node, button, testId, confirm,
+    portableQa: () => portableQa === true,
     close: () => {
       historyOpen = false;
       render();
@@ -222,14 +275,15 @@ export function renderAgentSettings(root, invoke) {
 
   function adopt(next) {
     const live = new Set(next.folders.map(folder => folder.uuid));
-    language = next.language === 'ru' ? 'ru' : 'en';
-    view = next;
-    if (next.platform !== 'windows') client = 'native';
     draft = {
       enabled: next.status.enabled,
       modules: [...next.status.modules],
       note_folder_uuids: next.status.note_folder_uuids.filter(uuid => live.has(uuid)),
     };
+    portableQa ??= next.portable_qa === true;
+    language = next.language === 'ru' ? 'ru' : 'en';
+    view = next;
+    if (next.platform !== 'windows') client = 'native';
     if (root.id === 'mcp-settings') {
       document.documentElement.lang = language;
       document.title = `${i18n().title} · Keyboard Helper`;
@@ -402,13 +456,14 @@ export function renderAgentSettings(root, invoke) {
       ? writing ? t.writeAccess : t.readOnly : t.noAccess;
     const links = node('div', null, 'mcp-header');
     links.append(testId(node('span', rights, 'mcp-badge'), 'rights'), button(t.history, 'history', () => {
+      if (busy || closed || portableQa === null) return;
       generation++;
       revealed = false;
       const tokenInput = root.querySelector('[data-testid=mcp-token]');
       if (tokenInput) tokenInput.value = '';
       historyOpen = true;
       history.open();
-    }, { disabled: busy, kind: 'primary' }));
+    }, { disabled: busy || portableQa === null, kind: 'primary' }));
     header.append(node('h1', t.title), state);
     root.replaceChildren(header, node('p', t.intro, 'mcp-muted'), links);
     const feedback = testId(node('p', null, 'mcp-muted'), 'feedback');
@@ -542,7 +597,8 @@ export function renderAgentSettings(root, invoke) {
       setup.append(clients);
     }
     if (wsl) setup.append(node('p', t.wslInterop, 'mcp-muted'));
-    const config = setupText(view);
+    const presentation = setupPresentation(view, language, client);
+    const config = presentation.config;
     if (config && !changed) {
       const input = testId(node('textarea'), 'setup');
       input.readOnly = true;
@@ -550,7 +606,7 @@ export function renderAgentSettings(root, invoke) {
       input.wrap = 'off';
       input.setAttribute('aria-label', setupTitle);
       input.value = config;
-      setup.append(node('p', wsl ? t.wslToml : t.toml), input,
+      setup.append(node('p', presentation.toml), input,
         button(t.copySetup, 'copy-setup', copySetup, { disabled: busy, kind: 'primary' }));
     } else {
       setup.append(node('p', !status.enabled ? t.needEnable : changed ? t.unsaved
@@ -559,12 +615,15 @@ export function renderAgentSettings(root, invoke) {
     if (status.enabled) {
       setup.append(node('p', t.privateEnv, 'mcp-muted'));
       if (wsl) {
-        const prompt = node('p');
-        prompt.append(node('code', WSL_PROMPT));
-        setup.append(node('p', t.wslEnv), prompt);
+        setup.append(node('p', presentation.env));
+        if (presentation.prompt) {
+          const prompt = node('p');
+          prompt.append(node('code', presentation.prompt));
+          setup.append(prompt);
+        }
       } else {
         const env = node('p');
-        (windows ? t.windowsEnv : t.unixEnv).split('`').forEach((part, i) => {
+        presentation.env.split('`').forEach((part, i) => {
           env.append(i % 2 ? node('code', part) : document.createTextNode(part));
         });
         setup.append(env);

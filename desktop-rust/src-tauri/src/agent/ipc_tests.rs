@@ -15,12 +15,12 @@ use tokio::{
 #[path = "ipc_pressure_tests.rs"]
 mod pressure;
 
-async fn send(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) {
+pub(super) async fn send(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) {
     io.write_u32(bytes.len() as u32).await.unwrap();
     io.write_all(bytes).await.unwrap();
 }
 
-async fn reply(io: &mut (impl AsyncRead + Unpin)) -> Option<Value> {
+pub(super) async fn reply(io: &mut (impl AsyncRead + Unpin)) -> Option<Value> {
     let bytes = bytes_reply(io).await;
     if bytes.is_empty() {
         None
@@ -48,7 +48,7 @@ fn proof(token: &str, role: &[u8], client: &[u8], server: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-async fn challenge(
+pub(super) async fn challenge(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     token: &str,
     client: &[u8; 32],

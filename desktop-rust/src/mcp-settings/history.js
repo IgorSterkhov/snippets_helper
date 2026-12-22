@@ -7,6 +7,7 @@ const COPY = {
     agent: 'MCP client', user_undo: 'User undo', label: 'Untitled operation', units: 'Records',
     pending: 'Sync pending', paused: 'Sync paused', failed: 'Sync failed', completed: 'Sync pass complete',
     sync: 'Saved locally. Sync state describes a sync pass, not delivery of this particular change.',
+    qaLocal: 'Only in this QA session', qaSync: 'Saved locally for this QA session. Sync is unavailable.',
     note: 'Note', snippet: 'Snippet', task: 'Task', checkbox: 'Checklist item', task_link: 'Task link',
     before: 'Before · undo restores this', after: 'After · recorded change', current: 'Current',
     live: 'Present', deleted: 'Deleted', absent: 'Did not exist', missing: 'Not available to display',
@@ -31,6 +32,7 @@ const COPY = {
     agent: 'Клиент MCP', user_undo: 'Отмена пользователем', label: 'Операция без названия', units: 'Записей',
     pending: 'Ожидает синхронизации', paused: 'Синхронизация приостановлена', failed: 'Ошибка синхронизации', completed: 'Цикл синхронизации завершён',
     sync: 'Сохранено локально. Статус относится к циклу синхронизации, а не к отдельной записи.',
+    qaLocal: 'Только в QA-сессии', qaSync: 'Сохранено локально, только для этой QA-сессии. Синхронизации нет.',
     note: 'Заметка', snippet: 'Сниппет', task: 'Задача', checkbox: 'Пункт чек-листа', task_link: 'Ссылка задачи',
     before: 'До · восстановится при отмене', after: 'После · записанное изменение', current: 'Сейчас',
     live: 'Существует', deleted: 'Удалена', absent: 'Не существовала', missing: 'Недоступно для просмотра',
@@ -65,7 +67,7 @@ const FIELDS = {
 const key = target => `${target.kind}:${target.uuid}`;
 const display = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 
-export function createHistory(root, { invoke, language, node, button, testId, confirm, close }) {
+export function createHistory(root, { invoke, language, node, button, testId, confirm, close, portableQa = () => false }) {
   let active = false, generation = 0, busy = false, stale = false, failure = null, restored = false;
   let selected = null, detail = null, page = null, listScroll = 0, seenThrough = 0;
   const t = () => COPY[language()];
@@ -88,7 +90,8 @@ export function createHistory(root, { invoke, language, node, button, testId, co
       dateStyle: 'medium', timeStyle: 'medium',
     }) : entry.created_at;
     return node('span', [
-      formatted, t()[entry.source] || entry.source, t()[entry.sync_status] || entry.sync_status,
+      formatted, t()[entry.source] || entry.source,
+      portableQa() ? t().qaLocal : (t()[entry.sync_status] || entry.sync_status),
       `${t().units}: ${entry.unit_count}`,
     ].join(' · '), 'mcp-journal-meta');
   }
@@ -172,7 +175,8 @@ export function createHistory(root, { invoke, language, node, button, testId, co
     const section = testId(node('section', null, 'mcp-journal-detail'), 'history-detail');
     if (!detail) return section;
     const { operation, revisions } = detail;
-    section.append(node('h2', operation.label || l.label), meta(operation), node('p', l.sync, 'mcp-muted'));
+    section.append(node('h2', operation.label || l.label), meta(operation),
+      node('p', portableQa() ? l.qaSync : l.sync, 'mcp-muted'));
     const group = node('div', null, 'mcp-actions');
     group.append(action(l.undoOperation, 'undo-operation', () => reviewUndo(null),
       { disabled: busy || stale || !whole(detail), kind: 'danger' }));

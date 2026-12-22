@@ -1,0 +1,61 @@
+name: Windows portable QA (no release)
+
+on:
+  push:
+    branches: [qa/windows-portable]
+
+permissions:
+  contents: read
+
+jobs:
+  portable-pair:
+    if: >-
+      github.repository == 'IgorSterkhov/snippets_helper' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/windows-portable' && github.run_attempt == '1'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Privately build and test the disposable QA pair
+        id: prepare
+        env:
+          KH_PORTABLE_QA_PHASE: prepare
+        shell: pwsh
+        run: python -I -B desktop-rust/scripts/windows_portable_smoke.py
+      - name: Stage and observe the disposable portable pair
+        id: smoke
+        shell: pwsh
+        run: python -I -B desktop-rust/scripts/windows_portable_smoke.py
+      - name: Reverify the exact pair and the opt-in
+        id: verify
+        if: >-
+          success() && steps.smoke.outcome == 'success' && github.run_attempt == '1' &&
+          contains(github.event.head_commit.message, '[portable-qa]')
+        env:
+          KH_PORTABLE_QA_PHASE: verify-upload
+          KH_PORTABLE_QA_APPROVED: 'true'
+        shell: pwsh
+        run: python -I -B desktop-rust/scripts/windows_portable_smoke.py
+      - name: Retain the opt-in portable pair for one day
+        if: >-
+          success() && steps.smoke.outcome == 'success' && steps.verify.outcome == 'success' &&
+          github.run_attempt == '1' && contains(github.event.head_commit.message, '[portable-qa]')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-portable-qa-pair
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/windows-portable-qa-pair/keyboard-helper-qa.exe
+            ${{ runner.temp }}/windows-portable-qa-pair/keyboard-helper-mcp.exe

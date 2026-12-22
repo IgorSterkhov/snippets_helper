@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keyboard Helper QA · Загрузка…</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script defer src="dashboard.js"></script>
+</head>
+<body>
+  <main>
+    <header class="heading">
+      <div>
+        <h1>Keyboard Helper QA</h1>
+        <p class="session"><span class="session-mark" aria-hidden="true"></span> Сессия <code id="session-marker">—</code></p>
+      </div>
+      <button id="open-settings" class="primary" type="button">Настройки MCP</button>
+    </header>
+    <p class="notice">Только учебные данные. При каждом запуске — новая сессия; синхронизации нет.</p>
+    <section aria-labelledby="sample-heading">
+      <header class="heading sample-heading">
+        <h2 id="sample-heading">Учебные записи</h2>
+        <button id="refresh" type="button">Обновить</button>
+      </header>
+      <ul id="samples" class="samples" aria-label="Учебные записи"></ul>
+      <p id="status" class="status" role="status">Загрузка записей…</p>
+    </section>
+  </main>
+</body>
+</html>

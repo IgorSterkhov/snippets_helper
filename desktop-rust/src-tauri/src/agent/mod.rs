@@ -16,6 +16,8 @@ pub mod backup;
 pub mod ui;
 mod service;
 mod private_fs;
+#[cfg(all(feature = "portable-qa", any(windows, test)))]
+pub(crate) mod qa_profile;
 pub use history::{apply_group, undo_operation, undo_record};
 pub use history::{history_revisions, history_storage_bytes, list_history};
 pub use ownership::bind_initial_owner;

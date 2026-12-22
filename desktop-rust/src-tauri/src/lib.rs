@@ -1,5 +1,5 @@
 use tauri::{Manager, WindowEvent};
-use tauri::http::{Method, Response, StatusCode};
+use tauri::http::{Response, StatusCode};
 
 mod db;
 mod agent;
@@ -12,6 +12,8 @@ mod sync;
 mod autostart;
 mod whisper;
 mod gemma;
+#[cfg(feature = "portable-qa")]
+pub mod portable_qa;
 
 fn write_log(msg: &str) {
     let log_path = dirs::data_dir()
@@ -64,7 +66,7 @@ pub fn run() {
     };
 
     let mcp_runtime = agent::runtime::Runtime::new(std::sync::Arc::new(db.clone()), db::mcp_runtime_dir());
-    tauri::Builder::default()
+    commands::agent::register_settings_protocol(tauri::Builder::default())
         .manage(db)
         .manage(mcp_runtime)
         .manage(commands::clickhouse_docs::ClickHouseDocUpdateProgressState::default())
@@ -72,25 +74,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
-        .register_uri_scheme_protocol("khmcp", |ctx, req| {
-            if ctx.webview_label() == commands::agent::LABEL
-                && req.method() == Method::GET
-                && req.uri().query().is_none()
-            {
-                if let Some((mime, bytes)) = commands::agent::asset(req.uri().path()) {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header("Content-Type", mime)
-                        .header("Content-Security-Policy", commands::agent::POLICY)
-                        .header("Cache-Control", "no-store")
-                        .header("X-Content-Type-Options", "nosniff")
-                        .header("X-Frame-Options", "DENY")
-                        .header("Referrer-Policy", "no-referrer")
-                        .body(bytes.to_vec()).unwrap();
-                }
-            }
-            Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap()
-        })
         .register_uri_scheme_protocol("khapp", |ctx, req| {
             let app = ctx.app_handle();
             let uri = req.uri().to_string();

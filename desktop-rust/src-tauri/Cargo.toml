@@ -2,6 +2,15 @@
 name = "keyboard-helper"
 version = "1.24.3"
 edition = "2021"
+default-run = "keyboard-helper"
+
+[[bin]]
+name = "keyboard-helper-qa"
+path = "src/bin/keyboard-helper-qa.rs"
+required-features = ["portable-qa"]
+
+[features]
+portable-qa = []
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "devtools"] }

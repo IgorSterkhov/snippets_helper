@@ -159,6 +159,76 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     windows::create(path)
 }
 
+// Unlike open_private_directory, the QA boundary must not accept an existing
+// directory, even if its owner/permissions already look right.
+#[cfg(all(feature = "portable-qa", any(windows, all(unix, test))))]
+pub(super) fn create_qa_directory(path: &Path) -> io::Result<fs::File> {
+    create_private_directory(path)?;
+    #[cfg(windows)]
+    return windows::directory_handle(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let directory = open_qa_unix_directory(path)?;
+        let meta = directory.metadata()?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o700 {
+            return Err(unsafe_path());
+        }
+        Ok(directory)
+    }
+}
+
+#[cfg(all(feature = "portable-qa", any(windows, all(unix, test))))]
+pub(super) fn pin_qa_parent(path: &Path) -> io::Result<(std::path::PathBuf, Vec<fs::File>)> {
+    #[cfg(windows)]
+    return windows::pin_qa_parent(path);
+    #[cfg(unix)]
+    {
+        no_links(path)?;
+        // Unix only runs fixtures. The authoritative Windows parent guards
+        // deny deletion/rename; these test handles do not need to emulate it.
+        let directory = open_qa_unix_directory(path)?;
+        Ok((path.canonicalize()?, vec![directory]))
+    }
+}
+
+#[cfg(all(feature = "portable-qa", unix, test))]
+fn open_qa_unix_directory(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(all(feature = "portable-qa", any(windows, all(unix, test))))]
+pub(super) fn reserve_qa_database(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    return create_backup_file(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
+}
+
+#[cfg(all(feature = "portable-qa", any(windows, all(unix, test))))]
+pub(super) fn qa_database_identity(path: &Path) -> io::Result<same_file::Handle> {
+    #[cfg(windows)]
+    return open_backup_file(path, 1);
+    #[cfg(unix)]
+    {
+        regular_file(path)?;
+        same_file::Handle::from_path(path)
+    }
+}
+
 #[cfg(windows)]
 pub(super) use windows::{
     backup_file_identity, create_backup_file, delete_backup_file, open_backup_file,
@@ -399,6 +469,46 @@ mod windows {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(PIN_SHARE)
             .open(path)
+    }
+
+    #[cfg(feature = "portable-qa")]
+    pub fn pin_qa_parent(path: &Path) -> io::Result<(std::path::PathBuf, Vec<fs::File>)> {
+        use std::path::Prefix;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        fn drive_path(path: &Path) -> io::Result<&str> {
+            if !path.is_absolute()
+                || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+                || !matches!(path.components().next(),
+                Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            {
+                return Err(unsafe_path());
+            }
+            let text = path.to_str().ok_or_else(unsafe_path)?;
+            Ok(text.strip_prefix(r"\\?\").unwrap_or(text))
+        }
+
+        let requested = drive_path(path)?;
+        let root = path.ancestors().last().ok_or_else(unsafe_path)?;
+        let drive = wide(OsStr::new(drive_path(root)?));
+        // SAFETY: drive is the NUL-terminated root of a fully qualified drive path.
+        if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 /* DRIVE_FIXED */ {
+            return Err(unsafe_path());
+        }
+        let ancestors: Vec<_> = path.ancestors().collect();
+        let mut guards = Vec::with_capacity(ancestors.len());
+        // No delete-sharing and no following reparse points. Open in order
+        // so an already verified parent stays pinned while its child opens.
+        for directory in ancestors.into_iter().rev() {
+            let file = open_directory_handle(directory)?;
+            verify_type(&file, true, 0)?;
+            guards.push(file);
+        }
+        let canonical = path.canonicalize()?;
+        if !drive_path(&canonical)?.eq_ignore_ascii_case(requested) {
+            return Err(unsafe_path());
+        }
+        Ok((canonical, guards))
     }
 
     pub fn open_backup_file(path: &Path, links: u32) -> io::Result<same_file::Handle> {
