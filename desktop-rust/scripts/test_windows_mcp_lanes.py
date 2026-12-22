@@ -15,6 +15,7 @@ from uuid import uuid4
 import windows_conflict_smoke as gui
 import windows_mcp_install_smoke as install
 import windows_mcp_installed_write as write
+import windows_mcp_installed_ui as installed_ui
 from windows_mcp_tray import OwnedWindows
 from windows_mcp_write_profile import checked_db, exact_path
 
@@ -221,6 +222,68 @@ class TestProcess:
 
 
 class InstalledMcpTest(unittest.TestCase):
+    def test_request_sync_closes_log_after_one_ready_request(self):
+        class StatusPage:
+            def __init__(self, opened, stuck=False):
+                self.opened = opened
+                self.stuck = stuck
+                self.busy = True
+                self.requests = 0
+                self.front = False
+
+            def bring_to_front(self):
+                self.front = True
+
+            def locator(self, selector):
+                if selector == '.sb-popup':
+                    return self.Popup(self)
+                if selector == '#status-bar .sb-sync':
+                    return self.Status(self)
+                raise AssertionError(selector)
+
+            def wait_for_function(self, expression):
+                if expression != "!document.querySelector('#status-bar .sb-dot-syncing')":
+                    raise AssertionError(expression)
+                self.busy = False
+
+            class Popup:
+                def __init__(self, page):
+                    self.page = page
+
+                def is_visible(self):
+                    return self.page.opened
+
+                def wait_for(self, *, state='visible'):
+                    if self.page.opened != (state == 'visible'):
+                        raise TimeoutError('popup state: ' + state)
+
+            class Status:
+                def __init__(self, page):
+                    self.page = page
+
+                def click(self):
+                    if not self.page.front:
+                        raise AssertionError('window not foreground')
+                    if self.page.opened:
+                        if not self.page.stuck:
+                            self.page.opened = False
+                    else:
+                        self.page.opened = True
+                        if not self.page.busy:
+                            self.page.requests += 1
+
+        for opened in (False, True):
+            with self.subTest(initially_open=opened):
+                page = StatusPage(opened)
+                installed_ui.request_sync(page)
+                self.assertEqual(page.requests, 1)
+                self.assertFalse(page.opened, 'log must not overlap Settings')
+
+        page = StatusPage(False, stuck=True)
+        with self.assertRaises(TimeoutError):
+            installed_ui.request_sync(page)
+        self.assertEqual(page.requests, 1)
+
     def stop(self, *, failure=None):
         events = []
         owned = OwnedWindows.__new__(OwnedWindows)

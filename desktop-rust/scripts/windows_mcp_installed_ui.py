@@ -218,3 +218,5 @@ def request_sync(main):
     main.wait_for_function("!document.querySelector('#status-bar .sb-dot-syncing')")
     main.locator("#status-bar .sb-sync").click()
     main.locator(".sb-popup").wait_for()
+    main.locator("#status-bar .sb-sync").click()
+    main.locator(".sb-popup").wait_for(state="hidden")
