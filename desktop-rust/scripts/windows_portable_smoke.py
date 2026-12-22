@@ -39,6 +39,13 @@ HOST = {
     'GITHUB_JOB': 'portable-pair', 'GITHUB_REF': 'refs/heads/qa/windows-portable',
     'GITHUB_RUN_ATTEMPT': '1',
 }
+# Only these literals may reach the Actions log or its public annotations.
+FAILURE_CODES = frozenset({
+    'E_ARGS', 'E_BROWSER', 'E_BUILD_HELPER', 'E_BUILD_QA', 'E_BUILD_VOICE_FIXTURE',
+    'E_DATABASE', 'E_EVIDENCE', 'E_HELPER', 'E_HOST', 'E_INTERNAL', 'E_OPT_IN',
+    'E_PAIR', 'E_PATH', 'E_PHASE', 'E_PREPARE_TOOL', 'E_PRODUCTION', 'E_PROFILE',
+    'E_PYTHON_TESTS', 'E_RUST_CASE', 'E_STAGE', 'E_STARTUP', 'E_WINDOWS',
+})
 RUST_CASES = (
     'agent::qa_profile::tests::refuses_existing_or_linked_roots',
     'agent::qa_profile::tests::refuses_sidecars_before_open',
@@ -375,8 +382,12 @@ def prepare(env, checkout, runner, profile_home, system):
         native_step([cargo, 'test', *common, '--lib', case, '--', '--exact'], native, build_env, 'E_RUST_CASE', case=case)
 
 
+def hosted(env, platform):
+    return platform == 'win32' and all(env.get(key) == value for key, value in HOST.items())
+
+
 def execute(env, platform, checkout, factory):
-    require(platform == 'win32' and all(env.get(key) == value for key, value in HOST.items()), 'E_HOST')
+    require(hosted(env, platform), 'E_HOST')
     run_id, sha = env.get('GITHUB_RUN_ID', ''), env.get('GITHUB_SHA', '')
     require(re.fullmatch(r'[1-9][0-9]{0,19}', run_id) and re.fullmatch(r'[0-9a-f]{40}', sha), 'E_HOST')
     phase = env.get('KH_PORTABLE_QA_PHASE', 'smoke')
@@ -548,17 +559,22 @@ class Windows:
 
 
 def main():
+    code = 'E_INTERNAL'
     try:
         require(len(sys.argv) == 1, 'E_ARGS')
         execute(os.environ, sys.platform, Path(__file__).absolute().parents[2], Windows)
     except Refused as failure:
-        print(failure, file=sys.stderr)
-        return 1
+        if len(failure.args) == 1 and type(failure.args[0]) is str and failure.args[0] in FAILURE_CODES:
+            code = failure.args[0]
     except Exception:
-        print('E_INTERNAL', file=sys.stderr)
-        return 1
-    print('PORTABLE_QA_OK')
-    return 0
+        pass  # Unexpected errors stay redacted.
+    else:
+        print('PORTABLE_QA_OK')
+        return 0
+    print(code, file=sys.stderr)
+    if hosted(os.environ, sys.platform):
+        print(f'::error title=Windows portable QA::{code}')
+    return 1
 
 
 if __name__ == '__main__':

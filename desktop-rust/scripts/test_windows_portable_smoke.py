@@ -21,6 +21,20 @@ PROFILE = 'com.keyboard-helper.qa.12345678-9abc-4def-8123-456789abcdef'
 USAGE = b'keyboard-helper-mcp: Usage: keyboard-helper-mcp --endpoint <local application endpoint>\n'
 
 
+class PollClock:
+    """Keep simulated process deadlines independent of real NTFS and scheduler delays."""
+    now = 0.0
+    late_by = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if seconds <= 0:
+            raise AssertionError('polling must make progress')
+        self.now += seconds + self.late_by
+
+
 class Child:
     pid = 437
 
@@ -87,7 +101,8 @@ class PackagingTest(unittest.TestCase):
         self.make_profile = self.seed_db
         self.helper_result = 1, b'', USAGE
         self.touched = []
-        self.enterContext(patch.multiple(self.smoke, STARTUP_SECONDS=0.02, POLL_SECONDS=0.001))
+        self.clock = PollClock()
+        self.enterContext(patch.multiple(self.smoke, time=self.clock, STARTUP_SECONDS=0.25))
 
     def event(self, message):
         self.event_file.write_text(json.dumps({
@@ -345,6 +360,14 @@ class PackagingTest(unittest.TestCase):
         class FakeHelper(Child):
             stdout = io.BytesIO()
             stderr = io.BytesIO(output)
+            waits = []
+
+            def wait(self, *, timeout):
+                # Popen.wait(0) can collect a child that already exited.
+                if not self.dead or not 0 <= timeout <= 0.06:
+                    raise RuntimeError('invalid helper cleanup')
+                self.waits.append(timeout)
+                return 1
 
         child = FakeHelper()
         child.dead = keep_open  # Descendant alone can hold the pipe open.
@@ -365,12 +388,19 @@ class PackagingTest(unittest.TestCase):
         self.assertTrue(reads)
         self.assertEqual(child.kills, 0 if keep_open else 1)
         self.assertTrue(child.stdout.closed and child.stderr.closed)
+        self.assertEqual(len(child.waits), 1)
+        return child.waits[0]
 
     def test_helper_capture_rejects_oversized_output_without_buffering_it(self):
         self.verify_helper_boundary(USAGE + b'x' * 4096, keep_open=False)
 
     def test_helper_capture_times_out_if_exited_childs_pipe_stays_open(self):
-        self.verify_helper_boundary(USAGE, keep_open=True)
+        self.assertGreater(self.verify_helper_boundary(USAGE, keep_open=True), 0)
+
+    def test_helper_late_wakeup_still_refuses_open_pipe_after_exit(self):
+        # A Windows scheduler tick may consume the entire cleanup reserve.
+        self.clock.late_by = 1 / 64
+        self.assertEqual(self.verify_helper_boundary(USAGE, keep_open=True), 0)
 
     def test_helper_capture_accepts_exact_bytes_only_after_both_eofs_and_exit(self):
         child = Child()
@@ -532,17 +562,34 @@ class PackagingTest(unittest.TestCase):
 
     def test_cli_never_prints_unexpected_exception_details(self):
         with patch.object(self.smoke, 'execute', side_effect=OSError('private marker')), \
+             patch.object(self.smoke.os, 'environ', {}), \
              patch.object(self.smoke.sys, 'argv', [str(SCRIPT)]), \
              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.smoke.main(), 1)
         self.assertEqual((out.getvalue(), err.getvalue()), ('', 'E_INTERNAL\n'))
 
+    def test_hosted_failure_annotation_contains_only_an_allowlisted_code(self):
+        for error, expected in ((self.smoke.Refused('E_PYTHON_TESTS'), 'E_PYTHON_TESTS'),
+                                (self.smoke.Refused('E_HELPER\n::warning::private'), 'E_INTERNAL'),
+                                (self.smoke.Refused('E_PRIVATE_MARKER'), 'E_INTERNAL'),
+                                (OSError('private marker'), 'E_INTERNAL')):
+            with self.subTest(expected=expected), \
+                 patch.object(self.smoke, 'execute', side_effect=error), \
+                 patch.object(self.smoke.os, 'environ', self.env), \
+                 patch.multiple(self.smoke.sys, platform='win32', argv=[str(SCRIPT)]), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(self.smoke.main(), 1)
+                self.assertEqual(err.getvalue(), expected + '\n')
+                self.assertEqual(out.getvalue(), f'::error title=Windows portable QA::{expected}\n')
+
     def test_cli_refuses_paths_or_flags_as_arguments_before_touching_windows(self):
         with patch.object(self.smoke, 'execute', side_effect=RuntimeError('unexpected execution')) as execute, \
+             patch.object(self.smoke.os, 'environ', self.env | {'GITHUB_RUN_ATTEMPT': '2'}), \
              patch.object(self.smoke.sys, 'argv', [str(SCRIPT), 'not-a-validated-path']), \
-             contextlib.redirect_stderr(io.StringIO()) as err:
+             contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.smoke.main(), 1)
         execute.assert_not_called()
+        self.assertEqual(out.getvalue(), '')
         self.assertEqual(err.getvalue(), 'E_ARGS\n')
 
 
