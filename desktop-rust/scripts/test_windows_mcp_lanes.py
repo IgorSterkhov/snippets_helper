@@ -16,7 +16,7 @@ import windows_conflict_smoke as gui
 import windows_mcp_install_smoke as install
 import windows_mcp_installed_write as write
 from windows_mcp_tray import OwnedWindows
-from windows_mcp_write_profile import checked_db
+from windows_mcp_write_profile import checked_db, exact_path
 
 
 ENV = {"WINDOWS_MCP_NSIS_INSTALLER": "setup.exe", "WINDOWS_MCP_STAGED_BRIDGE": "helper.exe"}
@@ -50,7 +50,22 @@ def grants(db, statement="SELECT credential_id FROM agent_mcp_access"):
         return conn.execute(statement).fetchall()
 
 
+def owned_root(raw):
+    return Path(raw).resolve(strict=True)
+
+
 class InstalledLanesTest(unittest.TestCase):
+    def test_owned_temp_alias_works_but_guard_still_rejects_it(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve(strict=True)
+            (root / "child").mkdir()
+            alias = root / "child" / ".."
+            self.assertNotEqual(alias, root)
+            with self.assertRaises(RuntimeError):
+                exact_path(alias, directory=True)
+            db, fixture = fixture_db(owned_root(alias))
+            self.assertEqual(checked_db(db, db), fixture.database_id)
+
     def test_explicit_lane_required(self):
         for flags, env in (
             (["--require-installer"], ENV),
@@ -77,7 +92,7 @@ class InstalledLanesTest(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as raw,
               patch.dict(os.environ, ENV, clear=True), patch.object(gui, "windows_paths") as paths,
               patch.object(gui, "windows_roots") as roots, patch.object(gui, "denied_egress") as proxy):
-            root = Path(raw)
+            root = owned_root(raw)
             paths.return_value = root / "app.exe", root / "fixture.db"
             roots.return_value = (root, root, root)
             with self.assertRaisesRegex(RuntimeError, r"fixture I213$"):
@@ -153,19 +168,19 @@ class InstalledLanesTest(unittest.TestCase):
                                   ("mcp", ["mcp", "conflict"], MCP),
                                   ("tray", ["tray"], [TRAY])):
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as raw:
-                self.assertEqual(self.route(Path(raw), lane), (work + ["peer closed", "proxy closed"], lines))
+                self.assertEqual(self.route(owned_root(raw), lane), (work + ["peer closed", "proxy closed"], lines))
 
     def test_late_signals_and_failed_lane_prevent_every_success_marker(self):
         for lane in ("mcp", "tray"):
             for late in ("peer", "proxy", "original", None):
                 with self.subTest(lane=lane, late=late), tempfile.TemporaryDirectory() as raw:
                     work = [lane] + (["conflict"] if lane == "mcp" and late else [])
-                    self.assertEqual(self.route(Path(raw), lane, late=late, result=(late is not None)),
+                    self.assertEqual(self.route(owned_root(raw), lane, late=late, result=(late is not None)),
                                      (work + ["peer closed", "proxy closed"], []))
 
     def test_does_not_create_or_modify_replacement_database_before_seed_or_cleanup(self):
         with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
+            root = owned_root(raw)
             db, fixture = fixture_db(root)
             original = root / "original.db"
             db.rename(original)
@@ -181,7 +196,7 @@ class InstalledLanesTest(unittest.TestCase):
 
     def test_cleanup_refuses_replaced_grant(self):
         with tempfile.TemporaryDirectory() as raw:
-            db, fixture = fixture_db(Path(raw))
+            db, fixture = fixture_db(owned_root(raw))
             with self.assertRaises(RuntimeError), install._seed_access(db, fixture, expected_db=db):
                 grants(db, "UPDATE agent_mcp_access SET credential_id='replacement'")
             self.assertEqual(grants(db), [("replacement",)])
@@ -440,7 +455,7 @@ class InstalledTrayTest(unittest.TestCase):
 
     def test_tray_without_write(self):
         with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw) / "keyboard-helper"
+            root = owned_root(raw) / "keyboard-helper"
             root.mkdir()
             self.assertEqual(self.run_lane(root), [
                 ("launch", True), "read", "ping", "Открыть", "read", "ping", "Выход", ("disconnect", True),
@@ -453,7 +468,7 @@ class InstalledTrayTest(unittest.TestCase):
         for failure, actions in (("menu", ["Открыть"]), ("target", ["Открыть"]),
                                  ("unclosed", ["Открыть", "Выход"])):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
-                root = Path(raw) / "keyboard-helper"
+                root = owned_root(raw) / "keyboard-helper"
                 root.mkdir()
                 prefix = [("launch", True), "read", "ping"]
                 if failure == "unclosed":
