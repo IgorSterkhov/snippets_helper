@@ -39,12 +39,19 @@ HOST = {
     'GITHUB_JOB': 'portable-pair', 'GITHUB_REF': 'refs/heads/qa/windows-portable',
     'GITHUB_RUN_ATTEMPT': '1',
 }
-# Only these literals may reach the Actions log or its public annotations.
+# Only codes made from these literals may reach the Actions log or public annotations.
+PAIR_PHASES = ('COPY', 'AFTER_HELPER', 'AFTER_APP', 'UPLOAD')
+PAIR_FILE_CHECKS = ('PATH', 'LINKS', 'SIZE')
 FAILURE_CODES = frozenset({
     'E_ARGS', 'E_BROWSER', 'E_BUILD_HELPER', 'E_BUILD_QA', 'E_BUILD_VOICE_FIXTURE',
     'E_DATABASE', 'E_EVIDENCE', 'E_HELPER', 'E_HOST', 'E_INTERNAL', 'E_OPT_IN',
-    'E_PAIR', 'E_PATH', 'E_PHASE', 'E_PREPARE_TOOL', 'E_PRODUCTION', 'E_PROFILE',
+    'E_PATH', 'E_PHASE', 'E_PREPARE_TOOL', 'E_PRODUCTION', 'E_PROFILE',
     'E_PYTHON_TESTS', 'E_RUST_CASE', 'E_STAGE', 'E_STARTUP', 'E_WINDOWS',
+    'E_PAIR_IDENTICAL', 'E_PAIR_SIDECAR_MISMATCH', 'E_PAIR_APP_ALIAS', 'E_PAIR_HELPER_ALIAS',
+    *(f'E_PAIR_{role}_{reason}' for role in ('APP', 'HELPER', 'SIDECAR') for reason in PAIR_FILE_CHECKS),
+    *(f'E_PAIR_{phase}_{role}_{reason}' for phase in PAIR_PHASES
+      for role in ('APP', 'HELPER') for reason in PAIR_FILE_CHECKS),
+    *(f'E_PAIR_{phase}_{reason}' for phase in PAIR_PHASES for reason in ('NAMES', 'HASH')),
 })
 RUST_CASES = (
     'agent::qa_profile::tests::refuses_existing_or_linked_roots',
@@ -121,7 +128,7 @@ def checked_path(path, code, *, directory=False, links=(1,), allow_missing_leaf=
         raise Refused(code) from None
 
 
-def cargo_alias(path, package):
+def cargo_alias(path, package, code):
     # Cargo may hard-link its public executable name to the compiler output.
     # A staged payload is a fresh file; only the two known source targets get
     # this exception and both names must point at the same file.
@@ -129,32 +136,35 @@ def cargo_alias(path, package):
     deps, build = path.parent / 'deps', path.parent / 'build' / package
     candidates = []
     if not absent(deps):
-        checked_path(deps, 'E_PAIR', directory=True)
+        checked_path(deps, code, directory=True)
+        # In the legacy deps layout MSVC omits the hash for local binaries.
+        # The exact compiler name is only a candidate; require samefile below.
         candidates.extend(entry for entry in deps.iterdir()
-                          if re.fullmatch(rf'{crate}-[0-9a-f]{{16}}\.exe', entry.name))
+                          if re.fullmatch(rf'{crate}(?:-[0-9a-f]{{16}})?\.exe', entry.name))
     if not absent(build):
-        checked_path(build, 'E_PAIR', directory=True)
+        checked_path(build, code, directory=True)
         for variant in build.iterdir():
             if re.fullmatch(r'[0-9a-f]{16}', variant.name):
-                checked_path(variant, 'E_PAIR', directory=True)
+                checked_path(variant, code, directory=True)
                 out = variant / 'out'
                 if not absent(out):
-                    checked_path(out, 'E_PAIR', directory=True)
+                    checked_path(out, code, directory=True)
                     binary = out / (crate + '.exe')
                     if not absent(binary):
                         candidates.append(binary)
     matches = 0
     for candidate in candidates:
-        checked_path(candidate, 'E_PAIR', links=(1, 2))
+        checked_path(candidate, code, links=(1, 2))
         matches += candidate.samefile(path)
-    require(matches == 1, 'E_PAIR')
+    require(matches == 1, code)
 
 
-def digest(path, *, cargo_package=None):
-    info = checked_path(path, 'E_PAIR', links=(1, 2) if cargo_package else (1,))
-    require(0 < info.st_size <= MAX_EXE, 'E_PAIR')
+def digest(path, role, *, cargo_package=None):
+    info = checked_path(path, f'E_PAIR_{role}_PATH', links=None)
+    require(info.st_nlink in ((1, 2) if cargo_package else (1,)), f'E_PAIR_{role}_LINKS')
+    require(0 < info.st_size <= MAX_EXE, f'E_PAIR_{role}_SIZE')
     if info.st_nlink == 2:
-        cargo_alias(path, cargo_package)
+        cargo_alias(path, cargo_package, f'E_PAIR_{role}_ALIAS')
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
@@ -164,15 +174,18 @@ def sources(checkout):
     app = native / 'target' / TRIPLE / 'debug' / APP
     helper = native / 'target/mcp-bridge-target' / TRIPLE / 'debug' / HELPER
     staged_helper = native / 'binaries' / f'keyboard-helper-mcp-{TRIPLE}.exe'
-    original = digest(app, cargo_package='keyboard-helper'), digest(helper, cargo_package='keyboard-helper-mcp')
-    require(original[0] != original[1] and original[1] == digest(staged_helper), 'E_PAIR')
+    original = (digest(app, 'APP', cargo_package='keyboard-helper'),
+                digest(helper, 'HELPER', cargo_package='keyboard-helper-mcp'))
+    require(original[0] != original[1], 'E_PAIR_IDENTICAL')
+    require(original[1] == digest(staged_helper, 'SIDECAR'), 'E_PAIR_SIDECAR_MISMATCH')
     return (app, helper), original
 
 
-def checked_pair(stage, original):
-    checked_path(stage, 'E_PAIR', directory=True)
-    require({path.name for path in stage.iterdir()} == {APP, HELPER}, 'E_PAIR')
-    require(tuple(digest(stage / name) for name in (APP, HELPER)) == original, 'E_PAIR')
+def checked_pair(stage, original, phase):
+    checked_path(stage, 'E_STAGE', directory=True)
+    require({path.name for path in stage.iterdir()} == {APP, HELPER}, f'E_PAIR_{phase}_NAMES')
+    current = digest(stage / APP, f'{phase}_APP'), digest(stage / HELPER, f'{phase}_HELPER')
+    require(current == original, f'E_PAIR_{phase}_HASH')
 
 
 def clean_profiles(roaming, local):
@@ -421,7 +434,7 @@ def execute(env, platform, checkout, factory):
         _, current = profile_identity(roaming, local)
         expected = evidence(current)
         require(info.st_size == len(expected) and receipt.read_bytes() == expected, 'E_EVIDENCE')
-        checked_pair(stage, original)
+        checked_pair(stage, original, 'UPLOAD')
         return
 
     require(not clean_profiles(roaming, local), 'E_PROFILE')
@@ -431,10 +444,10 @@ def execute(env, platform, checkout, factory):
     for source, name in zip(paths, (APP, HELPER)):
         with source.open('rb') as inp, (stage / name).open('xb') as out:
             shutil.copyfileobj(inp, out, length=1024 * 1024)
-    checked_pair(stage, original)
+    checked_pair(stage, original, 'COPY')
     child_env = {'SystemRoot': str(system), 'WINDIR': str(system), 'USERPROFILE': str(profile_home)}
     require(windows.helper_usage(stage / HELPER, child_env) == (1, b'', USAGE), 'E_HELPER')
-    checked_pair(stage, original)
+    checked_pair(stage, original, 'AFTER_HELPER')
     require(not clean_profiles(roaming, local), 'E_PROFILE')
     child = windows.spawn(stage / APP, child_env)
     try:
@@ -446,7 +459,7 @@ def execute(env, platform, checkout, factory):
         child.wait(timeout=10)
     _, current = profile_identity(roaming, local)
     require(current == observed, 'E_PROFILE')
-    checked_pair(stage, original)
+    checked_pair(stage, original, 'AFTER_APP')
     with receipt.open('xb') as stream:
         stream.write(evidence(observed))
 

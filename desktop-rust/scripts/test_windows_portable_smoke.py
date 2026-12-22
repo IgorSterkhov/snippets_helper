@@ -222,22 +222,33 @@ class PackagingTest(unittest.TestCase):
 
     def test_bad_source_cannot_be_packaged(self):
         self.sibling.write_bytes(b'wrong helper')
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_SIDECAR_MISMATCH')
         shutil.copyfile(self.helper, self.sibling)
         self.app.unlink()
         self.app.mkdir()
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_APP_PATH')
         self.app.rmdir()
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_APP_PATH')
         os.link(self.helper, self.app)
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_APP_ALIAS')
+
+    def test_bad_bridge_is_distinguished_from_a_bad_app_before_staging(self):
+        self.helper.write_bytes(self.app.read_bytes())
+        self.rejects('E_PAIR_IDENTICAL')
+        self.helper.unlink()
+        self.rejects('E_PAIR_HELPER_PATH')
+        shutil.copyfile(self.sibling, self.helper)
+        os.link(self.helper, self.profile_home / 'unrelated.exe')
+        self.rejects('E_PAIR_HELPER_ALIAS')
+        self.assertFalse(self.stage.exists())
+        self.assertNotIn('helper', self.touched)
 
     def test_empty_and_oversized_source_are_refused(self):
         self.app.write_bytes(b'')
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_APP_SIZE')
         self.app.write_bytes(b'fresh app')
         with patch.object(self.smoke, 'MAX_EXE', 4):
-            self.rejects('E_PAIR')
+            self.rejects('E_PAIR_APP_SIZE')
 
     def test_only_cargo_internal_second_link_allowed_on_build_outputs(self):
         build = self.app.parent / 'build/keyboard-helper/1020304050607080/out'
@@ -248,7 +259,7 @@ class PackagingTest(unittest.TestCase):
         os.link(self.helper, deps / 'keyboard_helper_mcp-1020304050607080.exe')
         extra = self.app.parent / 'not-a-cargo-output.exe'
         os.link(self.app, extra)
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_APP_LINKS')
         extra.unlink()
         try:
             self.execute()
@@ -257,19 +268,77 @@ class PackagingTest(unittest.TestCase):
         self.assertEqual((self.stage / APP).stat().st_nlink, 1)
         self.assertEqual((self.stage / HELPER).stat().st_nlink, 1)
 
+    def test_msvc_plain_deps_names_allow_only_the_compilers_own_second_link(self):
+        for path, name in ((self.app, 'keyboard_helper_qa.exe'), (self.helper, 'keyboard_helper_mcp.exe')):
+            deps = path.parent / 'deps'
+            deps.mkdir()
+            os.link(path, deps / name)
+        try:
+            self.execute()
+        except self.smoke.Refused as failure:
+            self.fail(f'unhashed Windows MSVC output refused: {failure}')
+        for name in (APP, HELPER):
+            self.assertEqual((self.stage / name).stat().st_nlink, 1)
+
+    def test_identical_bytes_in_deps_cannot_hide_a_foreign_second_link(self):
+        deps = self.app.parent / 'deps'
+        deps.mkdir()
+        shutil.copyfile(self.app, deps / 'keyboard_helper_qa.exe')
+        os.link(self.app, deps / 'keyboard_helper_qa-other.exe')
+        self.rejects('E_PAIR_APP_ALIAS')
+        self.assertFalse(self.stage.exists())
+        self.assertNotIn('helper', self.touched)
+
     def test_upload_rejects_modified_extra_missing_and_hard_linked_files(self):
         self.execute()
         self.env['KH_PORTABLE_QA_PHASE'] = 'verify-upload'
         extra, staged = self.stage / 'not-an-exe', self.stage / HELPER
         extra.touch()
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_UPLOAD_NAMES')
         extra.unlink()
         staged.write_bytes(b'altered')
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_UPLOAD_HASH')
         staged.unlink()
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_UPLOAD_NAMES')
         os.link(self.helper, staged)
-        self.rejects('E_PAIR')
+        self.rejects('E_PAIR_HELPER_ALIAS')
+
+    def test_sidecar_is_not_a_cargo_output_and_must_have_one_link(self):
+        os.link(self.sibling, self.profile_home / 'another-name.exe')
+        self.rejects('E_PAIR_SIDECAR_LINKS')
+        self.assertFalse(self.stage.exists())
+
+    def test_upload_rejects_an_extra_link_to_the_staged_helper_alone(self):
+        self.execute()
+        self.env['KH_PORTABLE_QA_PHASE'] = 'verify-upload'
+        os.link(self.stage / HELPER, self.profile_home / 'another-name.exe')
+        self.assertEqual(self.helper.stat().st_nlink, 1)
+        self.rejects('E_PAIR_UPLOAD_HELPER_LINKS')
+
+    def test_truncated_staged_app_after_helper_blocks_launch(self):
+        def truncate_app(path, env):
+            (path.parent / APP).write_bytes(b'')
+            return self.helper_result
+        with patch.object(self, 'helper_usage', side_effect=truncate_app):
+            self.rejects('E_PAIR_AFTER_HELPER_APP_SIZE')
+        self.assertNotIn('child', self.touched)
+
+    def test_new_staged_entry_during_helper_check_blocks_app_launch(self):
+        def unexpected_file(path, env):
+            (path.parent / 'forbidden.log').touch()
+            return self.helper_result
+        with patch.object(self, 'helper_usage', side_effect=unexpected_file):
+            self.rejects('E_PAIR_AFTER_HELPER_NAMES')
+        self.assertNotIn('child', self.touched)
+
+    def test_changed_staged_bytes_after_app_launch_block_evidence(self):
+        def change_pair():
+            self.seed_db()
+            (self.stage / HELPER).write_bytes(b'changed')
+        self.make_profile = change_pair
+        self.rejects('E_PAIR_AFTER_APP_HASH')
+        self.assertEqual(self.child.kills, 1)
+        self.assertFalse((self.temp / 'windows-portable-qa-evidence').exists())
 
     def test_upload_rejects_single_run_evidence_replay(self):
         self.execute()
@@ -570,6 +639,10 @@ class PackagingTest(unittest.TestCase):
 
     def test_hosted_failure_annotation_contains_only_an_allowlisted_code(self):
         for error, expected in ((self.smoke.Refused('E_PYTHON_TESTS'), 'E_PYTHON_TESTS'),
+                                (self.smoke.Refused('E_PAIR_APP_ALIAS'), 'E_PAIR_APP_ALIAS'),
+                                (self.smoke.Refused('E_PAIR_AFTER_APP_HASH'), 'E_PAIR_AFTER_APP_HASH'),
+                                (self.smoke.Refused('E_PAIR_UPLOAD_HELPER_LINKS'), 'E_PAIR_UPLOAD_HELPER_LINKS'),
+                                (self.smoke.Refused('E_PAIR_APP_PRIVATE'), 'E_INTERNAL'),
                                 (self.smoke.Refused('E_HELPER\n::warning::private'), 'E_INTERNAL'),
                                 (self.smoke.Refused('E_PRIVATE_MARKER'), 'E_INTERNAL'),
                                 (OSError('private marker'), 'E_INTERNAL')):
